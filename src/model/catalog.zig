@@ -15,7 +15,7 @@ pub const Route = struct {
     modelID: Text,
     protocol: Protocol = .chat,
 };
-const Model = struct {
+pub const Model = struct {
     id: Text,
     providerID: Text,
     modelID: Text,

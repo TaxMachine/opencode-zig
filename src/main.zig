@@ -97,10 +97,11 @@ pub fn main(init: std.process.Init) !void {
     db = try Database.open(try databasePath(a, managed));
     defer db.close();
     try accounts.init(db);
-    try goals.init(db);
+    // goal_history table is created by hostapi.init below
     try forms.init(db);
     try secrets.init(db);
-    try governor.init(a, init.io, db, &registry);
+    try hostapi.init(db);
+    govConfig = try hostapi.pluginOptions(a, init.io, db, "decisions-governor");
     defer modelArena.deinit();
     try loadModels(false);
     try db.exec("CREATE TABLE IF NOT EXISTS claims(session TEXT PRIMARY KEY REFERENCES sessions ON DELETE CASCADE,id TEXT NOT NULL)", &.{});
@@ -663,8 +664,14 @@ fn route(a: Allocator, req: http.Request) !Text {
         return occupancy.read(db, a, req, sid, eq(action, "context/raw"), ref, limit, catalog);
     }
     if (std.mem.startsWith(u8, action, "context/") and !registry.get("context-mode").active()) return error.NotFound;
-    if (get and eq(action, "context/stats")) return contextMode.stats(db, a, sid);
-    if (get and eq(action, "context/resume")) return contextMode.resumeSession(db, a, sid);
+    if (get and eq(action, "context/stats")) {
+        var c = contextCtx();
+        return hostapi.ctxMisc(&c, registry.get("context-mode"), a, sid, "stats", .null, .null);
+    }
+    if (get and eq(action, "context/resume")) {
+        var c = contextCtx();
+        return hostapi.ctxResume(&c, registry.get("context-mode"), a, sid);
+    }
     if (req.method == .delete and eq(action, "context/index")) {
         const source = req.param("source");
         if (source) |name| try db.exec("DELETE FROM documents WHERE session=? AND source=?", &.{ sid, name }) else try db.exec("DELETE FROM documents WHERE session=?", &.{sid});
@@ -672,12 +679,18 @@ fn route(a: Allocator, req: http.Request) !Text {
     }
     if (post and eq(action, "context/index")) {
         const doc = try parse(struct { source: Text, text: Text }, a, req.body);
-        try contextMode.index(db, sid, doc.source, doc.text);
+        {
+            var c = contextCtx();
+            try hostapi.ctxIndex(&c, a, sid, doc.source, doc.text);
+        }
         return "true";
     }
     if (post and eq(action, "context/search")) {
         const query = try parse(struct { query: Text, limit: u32 = 5 }, a, req.body);
-        return search(a, sid, query.query, query.limit);
+        {
+            var c = contextCtx();
+            return hostapi.ctxSearch(&c, registry.get("context-mode"), a, sid, query.query, &.{}, query.limit);
+        }
     }
     return error.NotFound;
 }
@@ -687,12 +700,15 @@ fn session(a: Allocator, sid: Text) !Text {
 fn rollback() void {
     db.exec("ROLLBACK", &.{}) catch {};
 }
-const contextMode = @import("plugins-host/context.zig");
-const governor = @import("plugins-host/governor.zig");
-const goals = @import("plugins-host/goals.zig");
-const Goal = goals.Goal;
+fn contextCtx() hostapi.Ctx {
+    return .{ .db = db, .io = runtimeIo, .models = models.models, .routes = models.routes, .namespace = "context-mode" };
+}
+const hostapi = @import("plugins-host/hostapi.zig");
+var govConfig: std.json.Value = .null;
+const Goal = hostapi.Goal;
 fn goalRequest(a: Allocator, sid: Text, body: ?Text) !Text {
-    return goals.handle(db, &registry, a, sid, body);
+    var ctx = hostapi.Ctx{ .db = db, .io = runtimeIo, .models = models.models, .routes = models.routes, .namespace = "goal" };
+    return hostapi.govGoalHandle(&ctx, &registry, a, sid, body);
 }
 const Delivery = enum { queue, steer };
 fn admit(a: Allocator, sid: Text, body: Text) !Text {
@@ -866,9 +882,12 @@ fn start(sid: Text, recover: ?Text) !*Job {
     try accounts.refresh(db, a, selected.providerID);
     if (accounts.changed) try loadModels(true);
     const available = try sessionCatalog(a, sid);
-    job.workspace.oracle = try governor.oracle(a, db, sid, available);
+    job.workspace.gov = .{ .registry = &registry, .ctx = .{ .db = db, .io = runtimeIo, .models = available.models, .routes = available.routes, .namespace = "decisions-governor" }, .config = govConfig };
+    job.workspace.reg = &registry;
+    job.workspace.cctx = .{ .db = db, .io = runtimeIo, .models = available.models, .routes = available.routes, .namespace = "context-mode", .interrupted = &job.interrupted };
     job.workspace.intent = try db.query(a, "SELECT coalesce((SELECT body FROM inbox WHERE session=?1 AND ready=1 ORDER BY rowid LIMIT 1),(SELECT body FROM messages WHERE session=?1 AND role='user' ORDER BY rowid DESC LIMIT 1),'')", &.{sid});
-    const pick = governor.model(selected, job.workspace.intent);
+    const routed = hostapi.govRoute(&job.workspace.gov.?, a, selected, job.workspace.intent);
+    const pick = routed.ref;
     var actual = pick;
     const resolved = available.resolve(pick) catch fallback: {
         actual = selected;
@@ -914,14 +933,14 @@ fn start(sid: Text, recover: ?Text) !*Job {
         try db.exec("DELETE FROM inbox WHERE id=?", &.{user.id});
         if (user.notification != null) continue;
         const text = try a.dupe(u8, user.text[0..@min(user.text.len, 16384)]);
-        const count = governor.title(text);
+        const count = hostapi.govTitle(&job.workspace.gov.?, a, text, routed.titleMaxChars, routed.titleEnabled);
         if (count > 0) try db.exec("INSERT OR IGNORE INTO savings(session,titles) SELECT id,1 FROM sessions WHERE id=? AND title='New session'", &.{sid});
         if (count > 0) try db.exec("UPDATE sessions SET title=? WHERE id=? AND title='New session'", &.{ text[0..count], sid });
     }
     // Pin the source boundary before the first local continuation. New messages
     // in the original service belong to its own branch after this point.
     try db.exec("UPDATE origins SET cutoff=coalesce((SELECT max(seq) FROM prior WHERE session=?1),-1) WHERE session=?1 AND cutoff IS NULL", &.{sid});
-    const budget = registry.get("context-mode").run(.{ 0, 262144, governor.historyCap(), 0 }) catch 262144;
+    const budget = registry.get("context-mode").run(.{ 0, 262144, routed.historyCap, 0 }) catch 262144;
     job.workspace.planning = eq(try db.query(a, "SELECT coalesce((SELECT agent FROM origins WHERE session=?),'build')", &.{sid}), "plan");
     const directory = try db.query(a, "SELECT directory FROM sessions WHERE id=?", &.{sid});
     try profiles.ensure(runtimeIo, db, a, directory);
@@ -994,7 +1013,8 @@ fn finish(job: *Job) !void {
             if (item.change) |change| try turnDiff.record(db, job.id, change);
         }
     }
-    const exhausted = try goals.charge(db, job.arena.allocator(), job.session, job.goal_id, job.usage.total());
+    var goal_ctx = hostapi.Ctx{ .db = db, .io = runtimeIo, .models = models.models, .routes = models.routes, .namespace = "goal" };
+    const exhausted = try hostapi.govCharge(&goal_ctx, &registry, job.arena.allocator(), job.session, job.goal_id, job.usage.total());
     // Preserve tool replies in the transcript, but release the continuation
     // claim before dispatch can spend another step on an exhausted goal.
     if (exhausted and results.len > 0) try db.exec("DELETE FROM claims WHERE session=?", &.{job.session});
@@ -1135,54 +1155,55 @@ fn commandResult(a: Allocator, sid: Text, name: Text, text: Text) anyerror!Text 
     }
     if (eq(name, "decisions-stats")) {
         if (!registry.get("decisions-governor").active()) return error.NotFound;
-        return db.query(a, "SELECT json_object('oracleCalls',coalesce((SELECT calls FROM judgments WHERE session=?1),0),'elidedBytes',coalesce((SELECT elided FROM judgments WHERE session=?1),0),'messages',count(*),'historyBytes',coalesce(sum(length(cast(body as blob))),0),'titlesGenerated',coalesce((SELECT titles FROM savings WHERE session=?1),0),'historyBytesOmitted',coalesce((SELECT dropped FROM savings WHERE session=?1),0)) FROM messages WHERE session=?1", &.{sid});
+        var gov = hostapi.Governor{ .registry = &registry, .ctx = .{ .db = db, .io = runtimeIo, .models = models.models, .routes = models.routes, .namespace = "decisions-governor" }, .config = govConfig };
+        const mc = try db.query(a, "SELECT count(*) FROM messages WHERE session=?", &.{sid});
+        return hostapi.govStats(&gov, a, sid, (std.fmt.parseInt(i64, mc, 10) catch 0));
     }
     if (!registry.get("context-mode").active()) return error.NotFound;
     if (text.len == 0) return error.Invalid;
     if (eq(name, "ctx-index")) {
-        try contextMode.index(db, sid, "command", text);
+        {
+            var c = contextCtx();
+            try hostapi.ctxIndex(&c, a, sid, "command", text);
+        }
         return "Text indexed in this session.";
     }
-    if (eq(name, "ctx-search")) return search(a, sid, text, 5);
+    if (eq(name, "ctx-search")) {
+        var c = contextCtx();
+        return hostapi.ctxSearch(&c, registry.get("context-mode"), a, sid, text, &.{}, 5);
+    }
     return error.NotFound;
-}
-fn search(a: Allocator, sid: Text, terms: Text, count: u32) !Text {
-    const limit = try registry.get("context-mode").run(.{ 2, 0, 0, count });
-    if (limit > 20) return error.Invalid;
-    const match_expr = blk: {
-        if (registry.get("context-mode").active() and terms.len <= 262144) {
-            if (registry.get("context-mode").callText(a, 10, terms, "")) |built| {
-                if (built.len > 0) break :blk built;
-            } else |_| {}
-        }
-        break :blk terms;
-    };
-    return db.query(a,
-        \\WITH hits AS MATERIALIZED (SELECT source,snippet(documents,2,'','','...',40) AS excerpt FROM documents WHERE documents MATCH ? AND session=? ORDER BY rank LIMIT ?)
-        \\SELECT json_group_array(json_object('source',source,'text',excerpt)) FROM hits
-    , &.{ match_expr, sid, try fmt(a, "{d}", .{limit}) });
 }
 
 fn pluginCall(a: Allocator, sid: Text, call: agentCall.Wire) !Text {
     const name = call.function.name;
     const args = call.function.arguments;
     if (registry.get("context-mode").active()) {
-        if (eq(name, "ctx_stats")) return contextMode.stats(db, a, sid);
-        if (eq(name, "ctx_resume")) return contextMode.resumeSession(db, a, sid);
-        if (eq(name, "ctx_doctor")) return db.query(a, "SELECT json_object('fts5',sqlite_compileoption_used('ENABLE_FTS5'),'sqlite',sqlite_version(),'indexed',count(*)) FROM documents WHERE session=?", &.{sid});
+        if (eq(name, "ctx_stats")) {
+            var c = contextCtx();
+            return hostapi.ctxMisc(&c, registry.get("context-mode"), a, sid, "stats", .null, .null);
+        }
+        if (eq(name, "ctx_resume")) {
+            var c = contextCtx();
+            return hostapi.ctxResume(&c, registry.get("context-mode"), a, sid);
+        }
+        if (eq(name, "ctx_doctor")) {
+            var c = contextCtx();
+            return hostapi.ctxMisc(&c, registry.get("context-mode"), a, sid, "doctor", .null, .null);
+        }
     }
     if (eq(name, "ctx_search") and registry.get("context-mode").active()) {
         const q = try parse(struct { query: ?Text = null, queries: []const Text = &.{}, limit: u32 = 5 }, a, args);
-        if (q.query) |term| return search(a, sid, term, q.limit);
-        if (q.queries.len == 0 or q.queries.len > 20) return error.Invalid;
-        var hits: std.ArrayList(std.json.Value) = .empty;
-        for (q.queries) |term| try hits.append(a, try parse(std.json.Value, a, try search(a, sid, term, q.limit)));
-        return json(a, hits.items);
+        var c = contextCtx();
+        return hostapi.ctxSearch(&c, registry.get("context-mode"), a, sid, q.query, q.queries, q.limit);
     }
     if (eq(name, "ctx_index") and registry.get("context-mode").active()) {
         const doc = try parse(struct { source: Text, text: Text }, a, args);
         if (doc.text.len == 0 or doc.source.len == 0) return error.Invalid;
-        try contextMode.index(db, sid, doc.source, doc.text);
+        {
+            var c = contextCtx();
+            try hostapi.ctxIndex(&c, a, sid, doc.source, doc.text);
+        }
         return "Indexed";
     }
     if (eq(name, "update_goal") or eq(name, "update_goal_plan") or eq(name, "goal_checkpoint")) {
@@ -1207,9 +1228,9 @@ fn recordCalls(a: Allocator, job: *Job, answer: Text) ![]const agent.Result {
             error.Invalid, error.Conflict, error.NotFound, error.Database => try json(a, .{ .@"error" = @errorName(err) }),
             else => return err,
         };
-        results[i] = .{ .tool_call_id = call.id.items, .content = try contextMode.condense(db, &registry, a, job.session, call.name.items, result) };
+        var cctx = contextCtx();
+        results[i] = .{ .tool_call_id = call.id.items, .content = try hostapi.ctxCondense(&cctx, registry.get("context-mode"), a, job.session, call.name.items, result) };
     }
-    if (job.workspace.oracle) |oracle| try db.exec("INSERT INTO judgments(session,calls,elided) VALUES(?,?,?) ON CONFLICT(session) DO UPDATE SET calls=calls+excluded.calls,elided=elided+excluded.elided", &.{ job.session, try fmt(a, "{d}", .{oracle.calls}), try fmt(a, "{d}", .{job.workspace.elided}) });
     const group = agent.Group{ .content = answer, .tool_calls = wires };
     const next = try identifier(a, "msg_", null);
     try db.exec("INSERT INTO spans(message,request,replies) VALUES(?,?,?)", &.{ job.id, try json(a, group), try json(a, results) });

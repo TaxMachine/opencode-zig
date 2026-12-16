@@ -3,7 +3,7 @@ const Module = @import("runtime.zig").Module;
 const Text = []const u8;
 const Registry = @This();
 const Status = enum(u8) { loading, active, failed };
-const Plugin = struct {
+pub const Plugin = struct {
     name: Text,
     id: Text,
     status: std.atomic.Value(Status) = .init(.loading),

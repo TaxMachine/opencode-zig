@@ -4,7 +4,8 @@ const Db = @import("../store/database.zig");
 const Calls = @import("../model/calls.zig").Calls;
 const Text = []const u8;
 const Allocator = std.mem.Allocator;
-const governor = @import("../plugins-host/governor.zig");
+const hostapi = @import("../plugins-host/hostapi.zig");
+const Registry = @import("../plugins-host/registry.zig");
 const Tool = enum { browser, decisions_ask, ctx_execute, ctx_batch, mcp, read, write, edit, bash, git_status, git_diff, list };
 const Args = struct { action: std.json.Value = .null, language: Text = "shell", code: Text = "", commands: []const Text = &.{}, server: Text = "", tool: Text = "", arguments: std.json.Value = .null, path: Text = "", content: ?Text = null, oldString: ?Text = null, newString: ?Text = null, command: Text = "" };
 const Invocation = struct { change: ?@import("../store/turn_diff.zig").Change = null, request: ?Text = null, tool: Tool, args: Args, input: Text = "", gate: permissions.Gate = .unseen, result: ?Text = null };
@@ -17,7 +18,9 @@ root: Text = "",
 sid: Text = "",
 planning: bool = false,
 intent: Text = "",
-oracle: ?governor.Oracle = null,
+gov: ?hostapi.Governor = null,
+reg: *Registry = undefined,
+cctx: hostapi.Ctx = undefined,
 elided: usize = 0,
 items: [8]?Invocation = @splat(null),
 finished: std.atomic.Value(bool) = .init(false),
@@ -30,7 +33,7 @@ pub fn prepare(self: *Work, io: std.Io, db: Db, job: anytype) !bool {
     if (self.state == .shell) {
         const item = &self.items[self.cursor].?;
         item.result = try jobs.take(self.allocator, item.request.?) orelse return false;
-        if (self.oracle != null and !self.interrupted.load(.acquire)) return self.spawn();
+        if (self.gov != null and !self.interrupted.load(.acquire)) return self.spawn();
         self.cursor += 1;
         return self.advance(db);
     }
@@ -83,8 +86,8 @@ pub fn prepare(self: *Work, io: std.Io, db: Db, job: anytype) !bool {
                 else => @tagName(item.tool),
             };
             const metadata = if (item.gate == .unseen) try std.json.parseFromSliceLeaky(std.json.Value, a, call.function.arguments, .{}) else .null;
-            if (item.tool == .bash and item.gate == .unseen and self.oracle != null and try permissions.unconfiguredShell(db, a, job.session, resource)) {
-                if (governor.lowRisk(&self.oracle.?, a, resource) catch false) item.gate = .allowed;
+            if (item.tool == .bash and item.gate == .unseen and self.gov != null and try permissions.unconfiguredShell(db, a, job.session, resource)) {
+                if (hostapi.govLowRisk(&self.gov.?, a, job.session, resource) catch false) item.gate = .allowed;
             }
             try permissions.authorize(db, a, &item.gate, job.session, .{ .id = call.id, .messageID = job.id }, action, resource, metadata);
         }
@@ -142,9 +145,9 @@ fn run(self: *Work) void {
         if (item.gate != .allowed or item.tool == .browser) continue;
         if (item.tool == .bash and item.result == null) return;
         if (item.result == null) item.result = self.execute(item) catch |err| std.json.Stringify.valueAlloc(self.allocator, .{ .@"error" = @errorName(err) }, .{}) catch "{\"error\":\"OutOfMemory\"}";
-        if (self.oracle) |*client| {
+        if (self.gov) |*gov| {
             const result = item.result.?;
-            if (item.tool != .decisions_ask and (governor.elide(self.allocator, client, self.intent, result) catch false)) {
+            if (item.tool != .decisions_ask and (hostapi.govElide(gov, self.allocator, self.sid, self.intent, result) catch false)) {
                 self.elided += result.len;
                 item.result = "Output omitted by the configured decision governor.";
             }
@@ -157,20 +160,12 @@ fn execute(self: *Work, item: *Invocation) !Text {
     if (!std.fs.path.isAbsolute(self.root)) return error.InvalidWorkspace;
     const args = item.args;
     switch (item.tool) {
-        .decisions_ask => return governor.askTool(a, if (self.oracle) |*client| client else null, item.input),
+        .decisions_ask => return if (self.gov) |*gov| hostapi.govAsk(gov, a, self.sid, item.input) else hostapi.unavailable_text,
         .mcp => return @import("../mcp/mcp.zig").call(a, self.root, self.sid, args.server, args.tool, if (args.arguments == .null) try std.json.parseFromSliceLeaky(std.json.Value, a, "{}", .{}) else args.arguments),
         .git_status => return self.process(&.{ "/usr/bin/git", "--no-optional-locks", "status", "--short", "--branch" }),
         .git_diff => return self.process(&.{ "/usr/bin/git", "diff", "--no-ext-diff", "--no-textconv", "HEAD" }),
-        .ctx_execute => return self.sandbox(args.language, args.code),
-        .ctx_batch => {
-            if (args.commands.len > 12) return error.BatchTooLarge;
-            var results: std.ArrayList(Text) = .empty;
-            for (args.commands) |command| {
-                if (self.interrupted.load(.acquire)) return error.Interrupted;
-                try results.append(a, try self.sandbox("shell", command));
-            }
-            return std.mem.join(a, "\n", results.items);
-        },
+        .ctx_execute => return hostapi.ctxExec(&self.cctx, self.reg.get("context-mode"), a, self.sid, self.root, args.language, args.code),
+        .ctx_batch => return hostapi.ctxBatch(&self.cctx, self.reg.get("context-mode"), a, self.sid, self.root, args.commands),
         .bash => unreachable,
         else => {},
     }
@@ -245,19 +240,4 @@ fn process(self: *Work, argv: []const Text) !Text {
     const result = try std.process.run(a, self.io, .{ .argv = argv, .cwd = .{ .path = self.root }, .environ_map = &env, .stdout_limit = .limited(131072), .stderr_limit = .limited(131072), .timeout = .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(30) } } });
     if (!std.unicode.utf8ValidateSlice(result.stdout) or !std.unicode.utf8ValidateSlice(result.stderr)) return error.BinaryOutput;
     return std.json.Stringify.valueAlloc(a, .{ .stdout = result.stdout, .stderr = result.stderr, .exitCode = if (result.term == .exited) @as(i32, result.term.exited) else -1 }, .{});
-}
-
-fn sandbox(self: *Work, language: Text, code: Text) !Text {
-    const runner: Text = if (std.mem.eql(u8, language, "python")) "/usr/bin/python3" else if (std.mem.eql(u8, language, "shell")) "/bin/bash" else return error.UnsupportedLanguage;
-    if (code.len == 0) return error.Invalid;
-    return self.process(&.{
-        "/usr/bin/bwrap", "--unshare-all", "--die-with-parent", "--new-session",
-        "--ro-bind",      "/usr",          "/usr",              "--symlink",
-        "usr/bin",        "/bin",          "--symlink",         "usr/lib64",
-        "/lib64",         "--symlink",     "usr/lib",           "/lib",
-        "--proc",         "/proc",         "--dev",             "/dev",
-        "--tmpfs",        "/tmp",          "--ro-bind",         self.root,
-        "/work",          "--chdir",       "/work",             runner,
-        "-c",             code,
-    });
 }
