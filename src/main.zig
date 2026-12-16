@@ -989,7 +989,18 @@ fn start(sid: Text, recover: ?Text) !*Job {
     // Pin the source boundary before the first local continuation. New messages
     // in the original service belong to its own branch after this point.
     try db.exec("UPDATE origins SET cutoff=coalesce((SELECT max(seq) FROM prior WHERE session=?1),-1) WHERE session=?1 AND cutoff IS NULL", &.{sid});
-    const budget = registry.get("context-mode").run(.{ 0, 262144, routed.historyCap, 0 }) catch 262144;
+    const model_budget: u32 = blk: {
+        for (available.models) |model| {
+            if (!eq(model.providerID, actual.providerID) or !eq(model.id, actual.id)) continue;
+            const limit = model.limit orelse break :blk 0;
+            if (limit != .object) break :blk 0;
+            const ctx = limit.object.get("context") orelse break :blk 0;
+            if (ctx != .integer) break :blk 0;
+            break :blk @intCast(@min(@max(ctx.integer * 3, 262144), 3000000));
+        }
+        break :blk 0;
+    };
+    const budget = @max(registry.get("context-mode").run(.{ 0, 262144, routed.historyCap, 0 }) catch 262144, model_budget);
     job.workspace.planning = eq(try db.query(a, "SELECT coalesce((SELECT agent FROM origins WHERE session=?),'build')", &.{sid}), "plan");
     const directory = try db.query(a, "SELECT directory FROM sessions WHERE id=?", &.{sid});
     try profiles.ensure(runtimeIo, db, a, directory);
@@ -1487,7 +1498,7 @@ fn historyPayload(a: Allocator, sid: Text, model_id: Text, budget: u32, catalog:
         \\SELECT json_patch(json_object('model',?2,'stream',json('true'),'messages',json_group_array(json(entry))),
         \\ CASE WHEN json_array_length(?4)>0 THEN json_object('tools',json(?4)) ELSE '{}' END)
         \\FROM (SELECT * FROM entries ORDER BY seq,position)
-    , &.{ sid, model_id, try fmt(a, "{d}", .{@min(262144, @max(budget, 131072))}), catalog, context, system_default });
+    , &.{ sid, model_id, try fmt(a, "{d}", .{@min(3000000, @max(budget, 131072))}), catalog, context, system_default });
 }
 
 fn insertSession(a: Allocator, sid: Text, title: Text, directory: Text, project: Text, parent_id: ?Text, agent_id: Text, model: Catalog.Ref) !Text {
