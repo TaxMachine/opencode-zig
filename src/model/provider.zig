@@ -26,7 +26,7 @@ const c = @cImport({
     @cInclude("sys/wait.h");
 });
 
-const bun_fetch_script = "const req = JSON.parse(await new Response(Bun.stdin.stream()).text());\nconst res = await fetch(req.url, { method: \"POST\", headers: req.headers, body: req.body, redirect: \"manual\" });\nprocess.stdout.write(\"STATUS \" + res.status + \"\\n\");\nconst reader = res.body.getReader();\nwhile (true) { const part = await reader.read(); if (part.done) break; process.stdout.write(part.value); }\n";
+const bun_fetch_script = "const fs = await import('node:fs');\nconst req = JSON.parse(await new Response(Bun.stdin.stream()).text());\nconst res = await fetch(req.url, { method: \"POST\", headers: req.headers, body: req.body, redirect: \"manual\" });\nfs.writeSync(1, \"STATUS \" + res.status + \"\\n\");\nconst reader = res.body.getReader();\nwhile (true) { const part = await reader.read(); if (part.done) break; fs.writeSync(1, part.value); }\nprocess.exit(0);\n";
 
 const Sink = struct {
     bytes: std.ArrayList(u8) = .empty,

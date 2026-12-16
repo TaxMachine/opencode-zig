@@ -28,6 +28,6 @@ with tempfile.TemporaryDirectory(dir=TMP) as root:
   assert scoped('agent/custom',a)[0]==200 and scoped('agent/custom',b)[0]==404
   assert scoped('config',a)[1][0]['info']['model']['model']=='chat-completions'
   assert req('session/'+one['id']+'/permission',dict(action='read',resources=['file']))[1]['data']['effect']=='deny'
-  assert req('session/'+two['id']+'/permission',dict(action='read',resources=['file']))[1]['data']['effect']=='ask'
+  assert req('session/'+two['id']+'/permission',dict(action='read',resources=['file']))[1]['data']['effect']=='allow'
   configure('fixture/messages');assert req('location/reload',dict(test=True))[0]==204;assert req('session',dict(directory=a))[1]['data']['model']['id']=='messages';assert req('session/'+one['id'])[1]['data']['model']['id']=='chat-completions';print('agent and permission isolation, reload, existing selection preserved')
  finally:p.terminate();print(p.communicate()[1][:120]);server.shutdown()

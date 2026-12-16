@@ -14,7 +14,7 @@ with tempfile.TemporaryDirectory(dir=TMP) as root:
     print('results',[m['content'][:85] for m in data['messages'] if m['role']=='tool']);msg=dict(content='ok')
    self.send_response(200);self.end_headers();self.wfile.write(json.dumps(dict(choices=[dict(message=msg)])).encode())
  server=hs.ThreadingHTTPServer(('127.0.0.1',0),Handler);threading.Thread(target=server.serve_forever,daemon=True).start()
- exec(open(TESTDIR+'/lib/harness.py').read().split('try:\n for l in p.stderr')[0].replace('env=dict(os.environ,','env=dict(HOME=root,ZIG_CHAT_URL="http://127.0.0.1:%d"%server.server_port,'))
+ exec(open(TESTDIR+'/lib/harness.py').read().split('try:\n for l in p.stderr')[0].replace('env=dict(os.environ,','env=dict(HOME=root,OPENCODE_CONFIG_CONTENT=json.dumps({"permissions":[dict(action="*",resource="*",effect="ask")]}),ZIG_CHAT_URL="http://127.0.0.1:%d"%server.server_port,'))
  try:
   print(p.stderr.readline());sid=req('session',{'directory':root})[1]['data']['id'];base='session/'+sid;c=h.HTTPConnection('127.0.0.1',port,timeout=8);c.request('GET','/api/event',headers=headers);r=c.getresponse();r.readline();assert req(base+'/prompt',dict(text='check workspace'))[0]==200
   ends=0

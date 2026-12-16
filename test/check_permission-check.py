@@ -7,5 +7,5 @@ with tempfile.TemporaryDirectory(dir=TMP) as root:
  try:
   print(p.stderr.readline());u,v=['session/'+req('session',dict(directory=root+'/'+x))[1]['data']['id']+'/permission' for x in ['a','b']]
   def ask(url,path):return req(url,dict(action='read',resources=[path]))[1]['data']
-  assert ask(u,'private/file')['effect']=='deny';r=ask(u,'file');assert r['effect']=='ask';reply='/'+r['id']+'/reply';assert req(v+reply,dict(decision='always'))[0]==404;assert req(u+reply,dict(decision='always'))[0]==204;assert ask(u,'file')['effect']=='allow';assert ask(v,'file')['effect']=='ask';print('deny policy, cross-session rejection, exact-directory grant passed')
+  assert ask(u,'private/file')['effect']=='deny';r=ask(u,'x.env');assert r['effect']=='ask';reply='/'+r['id']+'/reply';assert req(v+reply,dict(decision='always'))[0]==404;assert req(u+reply,dict(decision='always'))[0]==204;assert ask(u,'x.env')['effect']=='allow';assert ask(v,'x.env')['effect']=='ask';print('deny policy, cross-session rejection, exact-directory grant passed')
  finally:p.terminate();print(p.communicate()[1][:100])
