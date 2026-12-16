@@ -1487,7 +1487,7 @@ fn historyPayload(a: Allocator, sid: Text, model_id: Text, budget: u32, catalog:
     const env_block = try std.fmt.allocPrint(a, "Here is some useful information about the environment you are running in:\n<env>\n  Working directory: {s}\n  Workspace root folder: {s}\n  Is directory a git repo: {s}\n  Platform: {s}\n  Prefer /tmp/opencode over generic system temporary directories such as /tmp; it is pre-created and approved for external access.\n</env>\nWhen you create a worktree outside the current working directory and intend to use it as your primary working directory, consider using `execute` to call `tools.opencode.session.move` and make the worktree the session's working directory.", .{ directory, directory, if (is_git) "yes" else "no", @tagName(@import("builtin").os.tag) });
     const system_default = try std.fmt.allocPrint(a, "{s}\n{s}", .{ try agent.systemPrompt(a, catalog, model_id), env_block });
     // Sticky window: the oldest included seq advances only when the window
-    // exceeds the budget, and then only to ~70% of it, so consecutive
+    // exceeds the budget, and then only to ~50% of it, so consecutive
     // requests keep an identical prefix instead of sliding per step.
     var boundary: i64 = -9223372036854775807;
     {
@@ -1530,7 +1530,7 @@ fn historyPayload(a: Allocator, sid: Text, model_id: Text, budget: u32, catalog:
         }
         if (rows.len > 0 and boundary > newest) boundary = newest;
         if (window_used > eff) {
-            const target = @divTrunc(eff * 7, 10);
+            const target = @divTrunc(eff, 2);
             var next: ?i64 = null;
             for (rows) |row| if (row.used <= target) {
                 next = @min(next orelse row.seq, row.seq);
