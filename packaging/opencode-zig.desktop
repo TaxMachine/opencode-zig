@@ -9,3 +9,4 @@ Terminal=false
 Categories=Development;IDE;
 Keywords=opencode;zig;ai;coding;agent;
 StartupNotify=true
+StartupWMClass=opencode-zig

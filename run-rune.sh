@@ -81,5 +81,12 @@ else
 fi
 export OPENCODE_SERVER_PASSWORD=$pw
 unset ZIG_SERVER_PASSWORD
-say "launching $rune_bin --server $url"
-"$rune_bin" --server "$url"
+# Own Rune instance: a stock Rune already running holds the single-instance
+# lock keyed on its data folder, so a plain launch hands off to it and exits
+# without applying --server. RUNE_DIRS_ROOT gives this entry its own data
+# root (hence its own instance), and --app-id (honoured only for rooted
+# runs) matches the desktop entry id, so the window groups under it.
+export RUNE_DIRS_ROOT=${RUNE_DIRS_ROOT:-$state/rune-dirs}
+mkdir -p "$RUNE_DIRS_ROOT"
+say "launching $rune_bin --app-id=opencode-zig --server $url"
+"$rune_bin" --app-id=opencode-zig --server "$url"
