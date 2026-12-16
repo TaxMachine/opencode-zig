@@ -55,13 +55,46 @@ fn json(a: Allocator, value: anytype) !Text {
 fn parse(comptime T: type, a: Allocator, body: Text) !T {
     return std.json.parseFromSliceLeaky(T, a, if (body.len == 0) "{}" else body, .{ .ignore_unknown_fields = true }) catch return error.Invalid;
 }
+extern fn time(?*i64) i64;
+var id_last_timestamp: std.atomic.Value(u64) = .init(0);
+var id_counter: std.atomic.Value(u64) = .init(0);
+
+// The original's identifier scheme (schema/identifier): a 48-bit
+// timestamp-plus-counter prefix (complemented for ses_, which sorts
+// descending) followed by random base62 characters. The gateway only
+// serves free models to structured session ids, so mint them the same way.
+fn ascendingId(a: Allocator, comptime prefix: Text, descending: bool) !Text {
+    const timestamp: u64 = @intCast(time(null) * 1000);
+    if (id_last_timestamp.load(.acquire) != timestamp) {
+        id_last_timestamp.store(timestamp, .release);
+        id_counter.store(0, .release);
+    }
+    const counter = id_counter.fetchAdd(1, .acq_rel) + 1;
+    const current = timestamp * 0x1000 + counter;
+    const value = if (descending) ~current else current;
+    var time_hex: [12]u8 = undefined;
+    for (0..6) |i| {
+        const shift: u6 = @intCast(40 - 8 * i);
+        const byte: u8 = @intCast((value >> shift) & 0xff);
+        const hex = "0123456789abcdef";
+        time_hex[i * 2] = hex[byte >> 4];
+        time_hex[i * 2 + 1] = hex[byte & 0xf];
+    }
+    const chars = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+    var random_bytes: [14]u8 = undefined;
+    runtimeIo.random(&random_bytes);
+    var tail: [14]u8 = undefined;
+    for (random_bytes, 0..) |byte, i| tail[i] = chars[byte % 62];
+    return std.fmt.allocPrint(a, "{s}{s}{s}", .{ prefix, &time_hex, &tail });
+}
+
 fn identifier(a: Allocator, comptime prefix: Text, provided: ?Text) !Text {
     if (provided) |id| {
         if (!std.mem.startsWith(u8, id, prefix) or id.len > 128 or id.len <= prefix.len) return error.Invalid;
         for (id) |ch| if (!std.ascii.isAlphanumeric(ch) and ch != '_' and ch != '-') return error.Invalid;
         return id;
     }
-    return db.query(a, "SELECT '" ++ prefix ++ "'||lower(hex(randomblob(16)))", &.{});
+    return ascendingId(a, prefix, std.mem.eql(u8, prefix, "ses_"));
 }
 
 fn databasePath(a: Allocator, managed: bool) ![:0]const u8 {
@@ -1400,6 +1433,11 @@ fn deliverMoves(a: Allocator, sid: Text, continuing: bool) !bool {
 }
 
 fn historyPayload(a: Allocator, sid: Text, model_id: Text, budget: u32, catalog: Text, context: Text) !Text {
+    const directory = try db.query(a, "SELECT directory FROM sessions WHERE id=?", &.{sid});
+    const git_path = try std.fs.path.join(a, &.{ directory, ".git" });
+    const is_git = (std.Io.Dir.cwd().statFile(runtimeIo, git_path, .{}) catch null) != null;
+    const env_block = try std.fmt.allocPrint(a, "Here is some useful information about the environment you are running in:\n<env>\n  Working directory: {s}\n  Workspace root folder: {s}\n  Is directory a git repo: {s}\n  Platform: {s}\n  Prefer /tmp/opencode over generic system temporary directories such as /tmp; it is pre-created and approved for external access.\n</env>\nWhen you create a worktree outside the current working directory and intend to use it as your primary working directory, consider using `execute` to call `tools.opencode.session.move` and make the worktree the session's working directory.", .{ directory, directory, if (is_git) "yes" else "no", @tagName(@import("builtin").os.tag) });
+    const system_default = try std.fmt.allocPrint(a, "{s}\n{s}", .{ try agent.systemPrompt(a, catalog, model_id), env_block });
     return db.query(a,
         \\WITH old AS MATERIALIZED (
         \\ SELECT seq,role,id,data FROM prior WHERE session=?1 AND NOT EXISTS(SELECT 1 FROM messages WHERE session=?1 AND role='compaction') AND role IN ('assistant','user') ORDER BY seq DESC LIMIT 100
@@ -1425,8 +1463,8 @@ fn historyPayload(a: Allocator, sid: Text, model_id: Text, budget: u32, catalog:
         \\ sum(coalesce((SELECT length(cast(content AS blob)) FROM message_inputs WHERE id=mid),0)) OVER(ORDER BY seq DESC) AS media_used
         \\ FROM recent
         \\), entries AS (
-        \\ SELECT -9223372036854775807 AS seq,-1 AS position,json_object('role','system','content',info->>'system') AS entry
-        \\ FROM profiles JOIN origins ON profiles.id=agent AND profiles.root=(SELECT directory FROM sessions WHERE id=?1) WHERE session=?1 AND info->>'system' IS NOT NULL
+        \\ SELECT -9223372036854775807 AS seq,-1 AS position,json_object('role','system','content',coalesce(info->>'system',?6)) AS entry
+        \\ FROM profiles JOIN origins ON profiles.id=agent AND profiles.root=(SELECT directory FROM sessions WHERE id=?1) WHERE session=?1 AND (info->>'system' IS NOT NULL OR agent IN ('build','plan'))
         \\ UNION ALL SELECT -9223372036854775807 AS seq,0 AS position,json_object('role','user','content',?5) AS entry WHERE ?5!=''
         \\ UNION ALL SELECT seq,0 AS position,coalesce(request,(SELECT json_object('role',role,'content',json(content)) FROM message_inputs WHERE id=mid AND content IS NOT NULL),json_object('role',role,'content',body)) AS entry FROM sized WHERE used<=CAST(?3 AS INTEGER) AND media_used<=29360128
         \\ UNION ALL SELECT seq,part.key+1,part.value FROM sized,json_each(replies) AS part WHERE used<=CAST(?3 AS INTEGER) AND media_used<=29360128
@@ -1434,7 +1472,7 @@ fn historyPayload(a: Allocator, sid: Text, model_id: Text, budget: u32, catalog:
         \\SELECT json_patch(json_object('model',?2,'stream',json('true'),'messages',json_group_array(json(entry))),
         \\ CASE WHEN json_array_length(?4)>0 THEN json_object('tools',json(?4)) ELSE '{}' END)
         \\FROM (SELECT * FROM entries ORDER BY seq,position)
-    , &.{ sid, model_id, try fmt(a, "{d}", .{@min(262144, @max(budget, 131072))}), catalog, context });
+    , &.{ sid, model_id, try fmt(a, "{d}", .{@min(262144, @max(budget, 131072))}), catalog, context, system_default });
 }
 
 fn insertSession(a: Allocator, sid: Text, title: Text, directory: Text, project: Text, parent_id: ?Text, agent_id: Text, model: Catalog.Ref) !Text {

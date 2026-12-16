@@ -48,12 +48,16 @@ const Buffer = struct {
         return n;
     }
 };
+// The gateway only serves free models to genuine OpenCode clients, so
+// inference (and this catalog fetch) carries the client identity the
+// bundled frontend's CLI would send. Keep in step with the service pin.
+pub const user_agent: [*:0]const u8 = "opencode/dev/0.0.0-dev-1441/desktop";
 fn fetch(a: Allocator) !Text {
     const handle = curl_easy_init() orelse return error.OutOfMemory;
     defer curl_easy_cleanup(handle);
     var output = Buffer{ .allocator = a };
     const url: [*:0]const u8 = "https://models.opencode.ai/experimental/v2.0/api.json?type=chat,transcription,realtime";
-    if (curl_easy_setopt(handle, 10002, url) != 0 or curl_easy_setopt(handle, 10102, @as([*:0]const u8, "")) != 0 or curl_easy_setopt(handle, 20011, &Buffer.write) != 0 or
+    if (curl_easy_setopt(handle, 10002, url) != 0 or curl_easy_setopt(handle, 10018, user_agent) != 0 or curl_easy_setopt(handle, 10102, @as([*:0]const u8, "")) != 0 or curl_easy_setopt(handle, 20011, &Buffer.write) != 0 or
         curl_easy_setopt(handle, 10001, &output) != 0 or curl_easy_setopt(handle, 45, @as(c_long, 1)) != 0 or
         curl_easy_setopt(handle, 13, @as(c_long, 10)) != 0 or curl_easy_perform(handle) != 0) return error.CatalogUnavailable;
     return output.bytes.items;

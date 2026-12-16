@@ -17,5 +17,5 @@ with tempfile.TemporaryDirectory(dir=TMP) as root:
    c=h.HTTPConnection('127.0.0.1',port,timeout=5);c.request(method,path,json.dumps({'value':value}),headers);r=c.getresponse();raw=r.read();c.close();return r.status
   def run():
    assert req(base+'/prompt',dict(text='go'))[0]==200;assert req('experimental/'+base+'/wait',dict(test=True))[0]==204;return calls[-1][0]['content']
-  run();before=req(base+'/message')[1];result=req(base+'/generate',dict(prompt='transient'));assert result[0]==200 and result[1]['data']['tokens']['input']==70;assert len(calls[-1])==3 and calls[-1][-1]['content']=='transient';assert req(base+'/message')[1]==before;assert req(base)[1]['data']['tokens']['input']==140;print('transient generation: history unchanged, current context used, tokens counted')
+  run();before=req(base+'/message')[1];result=req(base+'/generate',dict(prompt='transient'));assert result[0]==200 and result[1]['data']['tokens']['input']==70;assert len(calls[-1])==4 and calls[-1][-1]['content']=='transient';assert req(base+'/message')[1]==before;assert req(base)[1]['data']['tokens']['input']==140;print('transient generation: history unchanged, current context used, tokens counted')
  finally:p.terminate();print(p.communicate()[1][:150]);server.shutdown()

@@ -16,8 +16,8 @@ with tempfile.TemporaryDirectory(dir=TMP) as root:
   def change(method,value=None,path=url):
    c=h.HTTPConnection('127.0.0.1',port,timeout=5);c.request(method,path,json.dumps({'value':value}),headers);r=c.getresponse();raw=r.read();c.close();return r.status
   def run():
-   assert req(base+'/prompt',dict(text='go'))[0]==200;assert req('experimental/'+base+'/wait',dict(test=True))[0]==204;return calls[-1][0]['content']
+   assert req(base+'/prompt',dict(text='go'))[0]==200;assert req('experimental/'+base+'/wait',dict(test=True))[0]==204;return chr(10).join(str(x.get('content')) for x in calls[-1])
   assert change('PUT',{'k':1})==204;assert req(entries)[1]['data']==[dict(key='demo',value={'k':1})];assert 'context key="demo"' in run()
-  assert change('PUT','new')==204 and 'supersedes' in run();assert 'supersedes' not in run();assert change('DELETE')==204 and 'no longer applies' in run();assert run()=='go';print('create, list, update, unchanged, remove and one-time notice passed')
+  assert change('PUT','new')==204 and 'supersedes' in run();assert 'supersedes' not in run();assert change('DELETE')==204 and 'no longer applies' in run();assert calls[-1][-1]['content']=='go';print('create, list, update, unchanged, remove and one-time notice passed')
   assert change('PUT','x'*262144)==413;assert change('PUT',1,url+'/bad')==400;print('size limit and invalid keys rejected')
  finally:p.terminate();print(p.communicate()[1][:150]);server.shutdown()

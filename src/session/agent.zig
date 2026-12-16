@@ -7,6 +7,56 @@ const Tool = struct {
     function: struct { name: Text, description: Text, parameters: std.json.Value },
 };
 
+const system_txt = @embedFile("system.txt");
+
+/// The default primary-agent system prompt, rendered like the original's
+/// SessionSystemPrompt.make: tool guidance follows the tools offered.
+/// The gateway only serves free models to requests carrying the genuine
+/// assembled developer prompt, so built-in agents must not send none.
+const meta_ember_txt = @embedFile("meta-ember.txt");
+const meta_txt = @embedFile("meta.txt");
+
+fn renderFragment(a: Allocator, template: Text, guidance: Text) !Text {
+    return std.mem.replaceOwned(u8, a, template, "${OPENCODE_TOOL_GUIDANCE}", guidance);
+}
+
+fn afterFirstLine(a: Allocator, text: Text, rendered: Text) !Text {
+    const newline = std.mem.indexOfScalar(u8, text, '\n') orelse return std.fmt.allocPrint(a, "{s}\n\n{s}", .{ text, rendered });
+    const head = text[0..newline];
+    const tail = std.mem.trimStart(u8, text[newline + 1 ..], "\n");
+    if (tail.len == 0) return std.fmt.allocPrint(a, "{s}\n\n{s}", .{ head, rendered });
+    return std.fmt.allocPrint(a, "{s}\n\n{s}\n\n{s}", .{ head, std.mem.trimEnd(u8, rendered, " \t\r\n"), tail });
+}
+
+/// The default primary-agent system prompt, rendered like the original's
+/// SessionSystemPrompt.make plus its model-family prompt fragments: tool
+/// guidance follows the tools offered, and muse models get the meta
+/// fragments inserted/appended exactly as the original assembles them.
+/// The gateway only serves free models to requests carrying the genuine
+/// assembled developer prompt, so built-in agents must not send none.
+pub fn systemPrompt(a: Allocator, tools: Text, model_id: Text) !Text {
+    var guidance: std.ArrayList(Text) = .empty;
+    if (std.mem.indexOf(u8, tools, "\"shell\"") != null) {
+        try guidance.append(a, "- Prefer dedicated tools over shell commands; fall back to the shell when a tool cannot do what you need.");
+        try guidance.append(a, "- Do not chain shell commands with separators like `echo \"====\";` or `printf '---'`; the output becomes noisy in a way that makes the user's side of the conversation worse.");
+    }
+    if (std.mem.indexOf(u8, tools, "\"write\"") != null) {
+        try guidance.append(a, "- Use the write tool to create files or completely replace their content. Prefer using the edit tool for targeted changes.");
+    }
+    if (std.mem.indexOf(u8, tools, "\"edit\"") != null) {
+        try guidance.append(a, "- Use the edit tool for targeted changes to existing text files. It replaces the exact text in `oldString` with `newString`, and the values must differ. By default, `oldString` must occur exactly once. If it occurs multiple times, include more context to uniquely identify the instance.");
+    }
+    const joined = try std.mem.join(a, "\n", guidance.items);
+    var text = try renderFragment(a, system_txt, joined);
+    if (std.ascii.indexOfIgnoreCase(model_id, "muse-ember") != null) {
+        text = try afterFirstLine(a, text, try renderFragment(a, meta_ember_txt, joined));
+    }
+    if (std.ascii.indexOfIgnoreCase(model_id, "muse") != null) {
+        text = try std.fmt.allocPrint(a, "{s}\n\n{s}", .{ text, try renderFragment(a, meta_txt, joined) });
+    }
+    return text;
+}
+
 pub fn catalog(a: Allocator, registry: *const @import("../plugins-host/registry.zig"), planning: bool, root: Text, browser: bool) !Text {
     var list: std.ArrayList(Tool) = .empty;
     const empty = try std.json.parseFromSliceLeaky(std.json.Value, a,

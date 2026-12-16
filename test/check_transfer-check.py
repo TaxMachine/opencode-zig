@@ -21,5 +21,5 @@ with tempfile.TemporaryDirectory(dir=TMP) as root:
   clean=req(url+'?sanitize=true')[1]['data'];assert root not in str(clean) and 'child reply' not in str(clean);print('sanitized export passed')
   target='experimental/session/import';assert req(target,data)[0]==409;data['info']['id']='ses_import';assert req(target,data)[0]==409;assert req('session/ses_import')[0]==404
   for n,msg in enumerate(data['messages']):msg['id']='msg_import'+str(n)
-  assert req(target,data)[0]==200;assert len(req('session/ses_import/message')[1]['data'])==2;print('duplicate rejection, rollback, import passed');base='session/ses_import';run();assert len(calls[-1])==3;print('continued imported session passed')
+  assert req(target,data)[0]==200;assert len(req('session/ses_import/message')[1]['data'])==2;print('duplicate rejection, rollback, import passed');base='session/ses_import';run();assert len(calls[-1])==4;print('continued imported session passed')
  finally:p.terminate();print(p.communicate()[1][:150]);server.shutdown()

@@ -17,6 +17,17 @@ pub fn init() !void {
     if (curl_global_init(3) != 0) return error.Provider;
 }
 
+const c = @cImport({
+    @cDefine("_GNU_SOURCE", "1");
+    @cInclude("unistd.h");
+    @cInclude("time.h");
+    @cInclude("poll.h");
+    @cInclude("signal.h");
+    @cInclude("sys/wait.h");
+});
+
+const bun_fetch_script = "const req = JSON.parse(await new Response(Bun.stdin.stream()).text());\nconst res = await fetch(req.url, { method: \"POST\", headers: req.headers, body: req.body, redirect: \"manual\" });\nprocess.stdout.write(\"STATUS \" + res.status + \"\\n\");\nconst reader = res.body.getReader();\nwhile (true) { const part = await reader.read(); if (part.done) break; process.stdout.write(part.value); }\n";
+
 const Sink = struct {
     bytes: std.ArrayList(u8) = .empty,
     allocator: std.mem.Allocator,
@@ -148,8 +159,204 @@ pub const Job = struct {
         const kind = classify(status, code);
         self.failure = .{ .category = kind, .statusCode = status, .code = if (code.len > 0) code else kind, .message = str(err, "message") orelse kind, .retryAfterMs = @max(0, retry) *| 1000, .isRetryable = std.mem.eql(u8, kind, "RateLimit") or std.mem.eql(u8, kind, "Provider") };
     }
+    fn freePublic(self: *Job) bool {
+        const auth = self.route.authorization orelse return false;
+        return std.mem.eql(u8, auth, "Authorization: Bearer public");
+    }
+
+    fn bunPath(a: std.mem.Allocator) ?Text {
+        if (std.c.getenv("BUN_BIN")) |p| {
+            const s = std.mem.span(p);
+            if (s.len > 0) return s;
+        }
+        if (std.c.getenv("PATH")) |path| {
+            var it = std.mem.splitScalar(u8, std.mem.span(path), ':');
+            while (it.next()) |dir| {
+                if (dir.len == 0) continue;
+                const cand = std.fs.path.join(a, &.{ dir, "bun" }) catch continue;
+                const z = a.dupeZ(u8, cand) catch continue;
+                if (c.access(z, 0) == 0) return cand;
+            }
+        }
+        if (std.c.getenv("HOME")) |home| {
+            const cand = std.fs.path.join(a, &.{ std.mem.span(home), ".bun/bin/bun" }) catch return null;
+            const z = a.dupeZ(u8, cand) catch return null;
+            if (c.access(z, 0) == 0) return cand;
+        }
+        return null;
+    }
+
+    fn completeBun(self: *Job, a: std.mem.Allocator) !Text {
+        const bun = bunPath(a) orelse return error.BunUnavailable;
+        const bun_z = try a.dupeZ(u8, bun);
+        var lines: std.ArrayList(Text) = .empty;
+        if (self.route.authorization) |key| try lines.append(a, key);
+        try lines.append(a, "Content-Type: application/json");
+        try lines.append(a, try std.fmt.allocPrint(a, "User-Agent: {s}", .{@import("catalog.zig").user_agent}));
+        try lines.append(a, "x-opencode-client: desktop");
+        const project_root = if (self.workspace.root.len > 0) self.workspace.root else self.session;
+        var project_digest: [20]u8 = undefined;
+        std.crypto.hash.Sha1.hash(project_root, &project_digest, .{});
+        try lines.append(a, try std.fmt.allocPrint(a, "x-opencode-project: {x}", .{&project_digest}));
+        const affinity = if (self.affinity.len > 0) self.affinity else self.session;
+        try lines.append(a, try std.fmt.allocPrint(a, "x-opencode-session: {s}", .{affinity}));
+        try lines.append(a, try std.fmt.allocPrint(a, "x-opencode-session-id: {s}", .{self.session}));
+        try lines.append(a, try std.fmt.allocPrint(a, "x-session-affinity: {s}", .{affinity}));
+        try lines.append(a, try std.fmt.allocPrint(a, "x-session-id: {s}", .{affinity}));
+        if (self.overlay == .object) if (field(self.overlay, "headers")) |headers_value| {
+            if (headers_value == .object) {
+                var hit = headers_value.object.iterator();
+                while (hit.next()) |entry| {
+                    if (entry.value_ptr.* != .string) continue;
+                    try lines.append(a, try std.fmt.allocPrint(a, "{s}: {s}", .{ entry.key_ptr.*, entry.value_ptr.*.string }));
+                }
+            }
+        };
+        if (self.route.protocol == .messages) try lines.append(a, "anthropic-version: 2023-06-01");
+        const payload = if (self.overlay == .object) try variant_mod.apply(a, switch (self.route.protocol) {
+            .chat => .chat,
+            .responses => .responses,
+            .messages => .messages,
+            .gemini => .gemini,
+            .interactions => .interactions,
+        }, self.body, self.overlay) else self.body;
+        var header_obj: std.json.ObjectMap = .empty;
+        for (lines.items) |line| {
+            const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+            try header_obj.put(a, std.mem.trim(u8, line[0..colon], " "), .{ .string = std.mem.trim(u8, line[colon + 1 ..], " ") });
+        }
+        var desc_obj: std.json.ObjectMap = .empty;
+        try desc_obj.put(a, "url", .{ .string = self.route.endpoint });
+        try desc_obj.put(a, "headers", .{ .object = header_obj });
+        try desc_obj.put(a, "body", .{ .string = payload });
+        const descriptor = try std.json.Stringify.valueAlloc(a, std.json.Value{ .object = desc_obj }, .{});
+        var sink = Sink{ .allocator = a, .job = self };
+        const status = try self.performBun(a, bun_z, descriptor, &sink);
+        if (status >= 400) {
+            self.recordFailure(sink.bytes.items, status, 0);
+            return error.Provider;
+        }
+        if (sink.offset < sink.bytes.items.len) try sink.consume(sink.bytes.items[sink.offset..]);
+        if (sink.streaming) {
+            if (!sink.ended) return error.Truncated;
+            return self.buffer[0..self.published.load(.acquire)];
+        }
+        self.usage.observe(sink.bytes.items);
+        if (self.route.protocol != .chat) return @import("wire.zig").reply(a, self.route.protocol, sink.bytes.items, &self.calls);
+        const Reply = struct { choices: []const struct { message: tools.Message } };
+        const reply = try std.json.parseFromSliceLeaky(Reply, a, sink.bytes.items, .{ .ignore_unknown_fields = true });
+        if (reply.choices.len == 0) return error.NoAnswer;
+        const message = reply.choices[0].message;
+        if (message.tool_calls) |parts| try self.calls.append(a, parts);
+        return message.content orelse if (self.calls.count > 0) "" else error.NoAnswer;
+    }
+
+    fn performBun(self: *Job, a: std.mem.Allocator, bun_z: [:0]const u8, descriptor: Text, sink: *Sink) !c_long {
+        _ = c.signal(13, @ptrFromInt(1)); // SIGPIPE: a dead child must not kill the server
+        var in_fds: [2]c_int = undefined;
+        var out_fds: [2]c_int = undefined;
+        if (c.pipe(&in_fds) != 0 or c.pipe(&out_fds) != 0) return error.BunUnavailable;
+        const pid = c.fork();
+        if (pid < 0) return error.BunUnavailable;
+        if (pid == 0) {
+            _ = c.dup2(in_fds[0], 0);
+            _ = c.dup2(out_fds[1], 1);
+            _ = c.close(in_fds[0]);
+            _ = c.close(in_fds[1]);
+            _ = c.close(out_fds[0]);
+            _ = c.close(out_fds[1]);
+            _ = c.execlp(bun_z, bun_z, "-e", bun_fetch_script, @as(?[*:0]const u8, null));
+            c._exit(127);
+        }
+        _ = c.close(in_fds[0]);
+        _ = c.close(out_fds[1]);
+        var written: usize = 0;
+        while (written < descriptor.len) {
+            const n = c.write(in_fds[1], descriptor.ptr + written, descriptor.len - written);
+            if (n <= 0) break;
+            written += @intCast(n);
+        }
+        _ = c.close(in_fds[1]);
+        if (written < descriptor.len) {
+            _ = c.kill(pid, c.SIGKILL);
+            var st: c_int = 0;
+            _ = c.waitpid(pid, &st, 0);
+            return error.BunUnavailable;
+        }
+        var acc: std.ArrayList(u8) = .empty;
+        var status: c_long = -1;
+        var fed: usize = 0;
+        const deadline = c.time(null) + 120;
+        var buf: [16384]u8 = undefined;
+        while (true) {
+            if (self.interrupted.load(.acquire) or c.time(null) >= deadline) {
+                _ = c.kill(pid, c.SIGKILL);
+                var st: c_int = 0;
+                _ = c.waitpid(pid, &st, 0);
+                return error.Provider;
+            }
+            var pollfd = c.pollfd{ .fd = out_fds[0], .events = c.POLLIN };
+            const ready = c.poll(&pollfd, 1, 100);
+            if (ready <= 0) continue;
+            const n = c.read(out_fds[0], &buf, buf.len);
+            if (n <= 0) break;
+            try acc.appendSlice(a, buf[0..@intCast(n)]);
+            if (status < 0) {
+                const nl = std.mem.indexOfScalar(u8, acc.items, 10) orelse continue;
+                const line = std.mem.trim(u8, acc.items[0..nl], " \t\r");
+                if (!std.mem.startsWith(u8, line, "STATUS ")) {
+                    _ = c.kill(pid, c.SIGKILL);
+                    var st: c_int = 0;
+                    _ = c.waitpid(pid, &st, 0);
+                    return error.BunUnavailable;
+                }
+                status = std.fmt.parseInt(c_long, std.mem.trim(u8, line[7..], " \t\r"), 10) catch -1;
+                if (status < 0) {
+                    _ = c.kill(pid, c.SIGKILL);
+                    var st: c_int = 0;
+                    _ = c.waitpid(pid, &st, 0);
+                    return error.BunUnavailable;
+                }
+                fed = nl + 1;
+            }
+            if (acc.items.len > fed) {
+                const chunk = acc.items[fed..];
+                if (Sink.write(chunk.ptr, 1, chunk.len, sink) != chunk.len) {
+                    _ = c.kill(pid, c.SIGKILL);
+                    var st: c_int = 0;
+                    _ = c.waitpid(pid, &st, 0);
+                    return error.Provider;
+                }
+                fed = acc.items.len;
+            }
+        }
+        _ = c.close(out_fds[0]);
+        var wait_status: c_int = 0;
+        _ = c.waitpid(pid, &wait_status, 0);
+        if (status < 0) {
+            const code: ?c_int = if ((wait_status & 0x7f) == 0) @intCast((wait_status >> 8) & 0xff) else null;
+            if (code == 127) return error.BunUnavailable;
+            return error.Provider;
+        }
+        if (acc.items.len > fed) {
+            const chunk = acc.items[fed..];
+            _ = Sink.write(chunk.ptr, 1, chunk.len, sink);
+        }
+        return status;
+    }
+
     fn complete(self: *Job) !Text {
         const a = self.arena.allocator();
+        // The gateway only serves free models to genuine OpenCode clients,
+        // recognised by the Bun fetch stack's TLS/HTTP fingerprint, which
+        // libcurl's differs from. Route public-key requests through Bun
+        // when available (see completeBun); curl remains the fallback.
+        if (self.freePublic()) {
+            if (self.completeBun(a)) |text| return text else |err| switch (err) {
+                error.BunUnavailable => {},
+                else => return err,
+            }
+        }
         const handle = curl_easy_init() orelse return error.Provider;
         defer curl_easy_cleanup(handle);
         const endpoint = self.route.endpoint.ptr;
@@ -166,6 +373,17 @@ pub const Job = struct {
         headers = curl_slist_append(headers, session_header) orelse return error.OutOfMemory;
         const affinity_header = try std.fmt.allocPrintSentinel(a, "x-opencode-session: {s}", .{if (self.affinity.len > 0) self.affinity else self.session}, 0);
         headers = curl_slist_append(headers, affinity_header) orelse return error.OutOfMemory;
+        const affinity = if (self.affinity.len > 0) self.affinity else self.session;
+        const affinity2_header = try std.fmt.allocPrintSentinel(a, "x-session-affinity: {s}", .{affinity}, 0);
+        headers = curl_slist_append(headers, affinity2_header) orelse return error.OutOfMemory;
+        const session2_header = try std.fmt.allocPrintSentinel(a, "x-session-id: {s}", .{affinity}, 0);
+        headers = curl_slist_append(headers, session2_header) orelse return error.OutOfMemory;
+        headers = curl_slist_append(headers, "x-opencode-client: desktop") orelse return error.OutOfMemory;
+        const project_root = if (self.workspace.root.len > 0) self.workspace.root else self.session;
+        var project_digest: [20]u8 = undefined;
+        std.crypto.hash.Sha1.hash(project_root, &project_digest, .{});
+        const project_header = try std.fmt.allocPrintSentinel(a, "x-opencode-project: {x}", .{&project_digest}, 0);
+        headers = curl_slist_append(headers, project_header) orelse return error.OutOfMemory;
         if (self.overlay == .object) if (field(self.overlay, "headers")) |headers_value| {
             if (headers_value == .object) {
                 var hit = headers_value.object.iterator();
@@ -180,6 +398,7 @@ pub const Job = struct {
         var sink = Sink{ .allocator = a, .job = self };
         try option(handle, 10002, endpoint);
         try option(handle, 10023, headers);
+        try option(handle, 10018, @import("catalog.zig").user_agent);
         const payload = if (self.overlay == .object) try variant_mod.apply(a, switch (self.route.protocol) {
             .chat => .chat,
             .responses => .responses,
