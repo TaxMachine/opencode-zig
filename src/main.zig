@@ -1491,7 +1491,7 @@ fn historyPayload(a: Allocator, sid: Text, model_id: Text, budget: u32, catalog:
     // requests keep an identical prefix instead of sliding per step.
     var boundary: i64 = -9223372036854775807;
     {
-        const eff: i64 = @min(3000000, @max(@as(i64, budget), 131072));
+        const eff: i64 = @min(3000000, @max(@as(i64, budget), 65536));
         const sized_rows = try db.query(a,
             \\WITH old AS MATERIALIZED (
             \\ SELECT seq,role,id,data FROM prior WHERE session=?1 AND NOT EXISTS(SELECT 1 FROM messages WHERE session=?1 AND role='compaction') AND role IN ('assistant','user') ORDER BY seq DESC LIMIT 100
@@ -1528,7 +1528,7 @@ fn historyPayload(a: Allocator, sid: Text, model_id: Text, budget: u32, catalog:
             newest = @max(newest, row.seq);
             if (row.seq >= boundary) window_used = @max(window_used, row.used);
         }
-        if (rows.len > 0 and boundary > newest) boundary = newest;
+        if (rows.len > 0 and boundary > newest) boundary = -9223372036854775807;
         if (window_used > eff) {
             const target = @divTrunc(eff, 2);
             var next: ?i64 = null;
@@ -1575,7 +1575,7 @@ fn historyPayload(a: Allocator, sid: Text, model_id: Text, budget: u32, catalog:
         \\SELECT json_patch(json_object('model',?2,'stream',json('true'),'messages',json_group_array(json(entry))),
         \\ CASE WHEN json_array_length(?4)>0 THEN json_object('tools',json(?4)) ELSE '{}' END)
         \\FROM (SELECT * FROM entries ORDER BY seq,position)
-    , &.{ sid, model_id, try fmt(a, "{d}", .{@min(3000000, @max(budget, 131072))}), catalog, context, system_default, try fmt(a, "{d}", .{boundary}) });
+    , &.{ sid, model_id, try fmt(a, "{d}", .{@min(3000000, @max(budget, 65536))}), catalog, context, system_default, try fmt(a, "{d}", .{boundary}) });
 }
 
 fn insertSession(a: Allocator, sid: Text, title: Text, directory: Text, project: Text, parent_id: ?Text, agent_id: Text, model: Catalog.Ref) !Text {

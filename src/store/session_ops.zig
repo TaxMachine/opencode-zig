@@ -70,6 +70,7 @@ pub fn commit(db: Db, a: Allocator, sid: Text) !void {
     try db.exec("DELETE FROM messages WHERE session=?1 AND rowid>=coalesce((SELECT rowid FROM messages WHERE id=?2 AND session=?1),9223372036854775807)", &.{ sid, mid });
     try db.exec("DELETE FROM messages WHERE session=?1 AND EXISTS(SELECT 1 FROM prior WHERE session=?1 AND id=?2)", &.{ sid, mid });
     try db.exec("UPDATE origins SET cutoff=coalesce((SELECT seq-1 FROM prior WHERE session=?1 AND id=?2),cutoff) WHERE session=?1", &.{ sid, mid });
+    try db.exec("UPDATE origins SET window_seq=NULL WHERE session=?", &.{sid});
     try db.exec("UPDATE properties SET staged=NULL WHERE session=?", &.{sid});
     try db.exec("COMMIT", &.{});
 }
