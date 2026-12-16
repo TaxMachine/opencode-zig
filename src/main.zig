@@ -142,7 +142,6 @@ pub fn main(init: std.process.Init) !void {
     try loadModels(false);
     try db.exec("CREATE TABLE IF NOT EXISTS claims(session TEXT PRIMARY KEY REFERENCES sessions ON DELETE CASCADE,id TEXT NOT NULL)", &.{});
     try db.exec("CREATE TABLE IF NOT EXISTS attempts(session TEXT PRIMARY KEY REFERENCES claims(session) ON DELETE CASCADE,n INTEGER NOT NULL)", &.{});
-    try db.exec("DELETE FROM claims WHERE session IN (SELECT session FROM attempts WHERE n>=3)", &.{});
     try db.exec("CREATE TABLE IF NOT EXISTS savings(session TEXT PRIMARY KEY REFERENCES sessions ON DELETE CASCADE,titles INTEGER DEFAULT 0,dropped INTEGER DEFAULT 0)", &.{});
     try db.exec("CREATE TABLE IF NOT EXISTS spans(message TEXT PRIMARY KEY REFERENCES messages ON DELETE CASCADE,request TEXT NOT NULL,replies TEXT NOT NULL)", &.{});
     if (std.mem.eql(u8, try db.query(a, "SELECT count(*) FROM pragma_table_info('spans') WHERE name='reasoning'", &.{}), "0")) try db.exec("ALTER TABLE spans ADD COLUMN reasoning TEXT", &.{});
@@ -151,6 +150,7 @@ pub fn main(init: std.process.Init) !void {
     try db.exec("CREATE TABLE IF NOT EXISTS selections(session TEXT PRIMARY KEY REFERENCES sessions ON DELETE CASCADE,ref TEXT NOT NULL)", &.{});
     try ops.init(db);
     try history.init(db, a);
+    if (std.mem.eql(u8, try db.query(a, "SELECT count(*) FROM pragma_table_info('origins') WHERE name='window_seq'", &.{}), "0")) try db.exec("ALTER TABLE origins ADD COLUMN window_seq INTEGER", &.{});
     try compact.init(db);
     try db.exec("CREATE TABLE IF NOT EXISTS step_counts(session TEXT PRIMARY KEY REFERENCES claims ON DELETE CASCADE,completed INTEGER NOT NULL)", &.{});
     try blobs.init(db, a);
@@ -179,6 +179,12 @@ pub fn main(init: std.process.Init) !void {
     defer loader.join();
     const port = if (service_settings) |chosen| chosen.port else try std.fmt.parseInt(u16, env("ZIG_PORT", "4197"), 10);
     @import("net/tunnel.zig").server_port = port;
+    {
+        const boot_claims = try db.query(a, "SELECT json_group_array(json_object('sid',session,'id',id)) FROM claims", &.{});
+        for (try parse([]struct { sid: Text, id: Text }, a, boot_claims)) |claim| {
+            bootResume(a, claim.sid) catch |err| std.log.err("resume {s}: {t}", .{ claim.sid, err });
+        }
+    }
     try http.serve(port, handle, tick, if (managed) service.listening else null);
 }
 
@@ -913,6 +919,28 @@ fn dispatch() !void {
 // A step that cannot start settles the session as failed, as a thrown drain
 // does in the original: the error reaches the client and the prompt stays
 // queued for the next wake, instead of being retried on every timer tick.
+// Boot sweep for claims left by a previous process: count one resume
+// against the per-turn budget (the terminal event resets it via the
+// claim cascade), terminalize exhausted turns, and leave a synthetic
+// notice the resumed step promotes like the original does.
+fn bootResume(a: Allocator, sid: Text) !void {
+    try db.exec("BEGIN", &.{});
+    errdefer rollback();
+    try db.exec("INSERT INTO attempts VALUES(?,1) ON CONFLICT(session) DO UPDATE SET n=n+1", &.{sid});
+    const attempts = try std.fmt.parseInt(i64, try db.query(a, "SELECT n FROM attempts WHERE session=?", &.{sid}), 10);
+    if (attempts > 10) {
+        const Failure = @import("model/provider.zig").Failure;
+        const event = try appendEvent(a, sid, try json(a, .{ .type = "session.execution.failed", .data = .{ .sessionID = sid, .@"error" = Failure{ .message = "Execution was interrupted repeatedly and will not be resumed automatically.", .code = "aborted", .category = "Aborted" } } }));
+        try db.exec("DELETE FROM claims WHERE session=?", &.{sid});
+        try db.exec("COMMIT", &.{});
+        http.broadcast(event);
+        return;
+    }
+    const note = try enqueueSynthetic(a, sid, try identifier(a, "msg_", null), .{ .text = "The server restarted while you were working. Continue from where you left off without repeating completed work.", .description = "Continuing after restart", .metadata = try parse(std.json.Value, a, "{\"notice\":\"restart\"}"), .@"resume" = true });
+    try db.exec("COMMIT", &.{});
+    http.broadcast(note.event);
+}
+
 fn failStart(a: Allocator, sid: Text, err: anyerror) void {
     std.log.err("start {s}: {t}", .{ sid, err });
     const Failure = @import("model/provider.zig").Failure;
@@ -989,18 +1017,11 @@ fn start(sid: Text, recover: ?Text) !*Job {
     // Pin the source boundary before the first local continuation. New messages
     // in the original service belong to its own branch after this point.
     try db.exec("UPDATE origins SET cutoff=coalesce((SELECT max(seq) FROM prior WHERE session=?1),-1) WHERE session=?1 AND cutoff IS NULL", &.{sid});
-    const model_budget: u32 = blk: {
-        for (available.models) |model| {
-            if (!eq(model.providerID, actual.providerID) or !eq(model.id, actual.id)) continue;
-            const limit = model.limit orelse break :blk 0;
-            if (limit != .object) break :blk 0;
-            const ctx = limit.object.get("context") orelse break :blk 0;
-            if (ctx != .integer) break :blk 0;
-            break :blk @intCast(@min(@max(ctx.integer * 3, 262144), 3000000));
-        }
-        break :blk 0;
-    };
-    const budget = @max(registry.get("context-mode").run(.{ 0, 262144, routed.historyCap, 0 }) catch 262144, model_budget);
+    // The governor/context-mode cap is the working set: model-sized windows
+    // make every gateway cache miss re-bill the whole history. The sticky
+    // boundary in historyPayload keeps the prefix stable between drops.
+    const guest_budget = registry.get("context-mode").run(.{ 0, 262144, routed.historyCap, 0 }) catch 262144;
+    const budget = if (guest_budget == 0) @as(u32, 262144) else guest_budget;
     job.workspace.planning = eq(try db.query(a, "SELECT coalesce((SELECT agent FROM origins WHERE session=?),'build')", &.{sid}), "plan");
     const directory = try db.query(a, "SELECT directory FROM sessions WHERE id=?", &.{sid});
     try profiles.ensure(runtimeIo, db, a, directory);
@@ -1017,6 +1038,7 @@ fn start(sid: Text, recover: ?Text) !*Job {
     const snapshot = if (job.compaction == null) try instructions.snapshot(db, a, sid, true) else "";
     const context = if (job.last_step) try std.mem.concat(a, u8, &.{ snapshot, "\nThis is the last step. Answer with the information already gathered; do not call tools." }) else snapshot;
     const payload = try historyPayload(a, sid, job.route.modelID, budget, catalog, context);
+
     if (recover == null) try db.exec("INSERT INTO savings(session,dropped) SELECT ?1,max(0,coalesce(sum(length(cast(body AS blob))),0)-(SELECT coalesce(sum(length(cast(json_extract(value,'$.content') AS blob))),0) FROM json_each(?2,'$.messages') WHERE json_extract(value,'$.role')!='tool')) FROM messages WHERE session=?1 ON CONFLICT(session) DO UPDATE SET dropped=dropped+excluded.dropped", &.{ sid, payload });
     const request = if (job.compaction != null) try compact.request(db, a, payload) else payload;
     job.body = try a.dupeZ(u8, try @import("model/wire.zig").request(a, job.route.protocol, request));
@@ -1025,7 +1047,6 @@ fn start(sid: Text, recover: ?Text) !*Job {
         try db.exec("INSERT INTO compact_claim VALUES(?,?)", &.{ sid, input });
         try db.exec("DELETE FROM inbox WHERE id=?", &.{input});
     };
-    try db.exec("INSERT INTO attempts VALUES(?,1) ON CONFLICT(session) DO UPDATE SET n=n+1", &.{sid});
     try db.exec("COMMIT", &.{});
     if (started) |event| http.broadcast(event);
     for (delivered.items) |user| {
@@ -1465,6 +1486,62 @@ fn historyPayload(a: Allocator, sid: Text, model_id: Text, budget: u32, catalog:
     const is_git = (std.Io.Dir.cwd().statFile(runtimeIo, git_path, .{}) catch null) != null;
     const env_block = try std.fmt.allocPrint(a, "Here is some useful information about the environment you are running in:\n<env>\n  Working directory: {s}\n  Workspace root folder: {s}\n  Is directory a git repo: {s}\n  Platform: {s}\n  Prefer /tmp/opencode over generic system temporary directories such as /tmp; it is pre-created and approved for external access.\n</env>\nWhen you create a worktree outside the current working directory and intend to use it as your primary working directory, consider using `execute` to call `tools.opencode.session.move` and make the worktree the session's working directory.", .{ directory, directory, if (is_git) "yes" else "no", @tagName(@import("builtin").os.tag) });
     const system_default = try std.fmt.allocPrint(a, "{s}\n{s}", .{ try agent.systemPrompt(a, catalog, model_id), env_block });
+    // Sticky window: the oldest included seq advances only when the window
+    // exceeds the budget, and then only to ~70% of it, so consecutive
+    // requests keep an identical prefix instead of sliding per step.
+    var boundary: i64 = -9223372036854775807;
+    {
+        const eff: i64 = @min(3000000, @max(@as(i64, budget), 131072));
+        const sized_rows = try db.query(a,
+            \\WITH old AS MATERIALIZED (
+            \\ SELECT seq,role,id,data FROM prior WHERE session=?1 AND NOT EXISTS(SELECT 1 FROM messages WHERE session=?1 AND role='compaction') AND role IN ('assistant','user') ORDER BY seq DESC LIMIT 100
+            \\), source AS (
+            \\ SELECT seq,role,data,CASE WHEN EXISTS(SELECT 1 FROM prior_parts WHERE message_id=old.id)
+            \\ THEN (SELECT json_group_array(json(data)) FROM (SELECT data FROM prior_parts WHERE message_id=old.id ORDER BY ordinal))
+            \\ ELSE data->'content' END AS parts FROM old
+            \\), recent AS (
+            \\ SELECT m.rowid AS seq,CASE WHEN m.role='assistant' THEN 'assistant' ELSE 'user' END AS role,m.body,s.request,s.replies,m.id AS mid
+            \\ FROM messages m LEFT JOIN spans s ON m.id=s.message WHERE m.session=?1 AND m.rowid>=coalesce((SELECT max(rowid) FROM messages WHERE session=?1 AND role='compaction'),0)
+            \\ UNION ALL
+            \\ SELECT seq-max(seq) OVER()-1,role,coalesce(data->>'text',
+            \\ (SELECT group_concat(value->>'text',char(10)) FROM json_each(parts) WHERE value->>'type'='text'),''),
+            \\ CASE WHEN EXISTS(SELECT 1 FROM json_each(parts) WHERE value->>'type'='tool') THEN
+            \\ json_object('role','assistant','content',coalesce((SELECT group_concat(value->>'text',char(10)) FROM json_each(parts) WHERE value->>'type'='text'),''),
+            \\ 'tool_calls',json((SELECT json_group_array(json_object('type','function','id',value->>'id','function',
+            \\ json_object('name',value->>'name','arguments',coalesce(value->>'$.state.input','{}')))) FROM json_each(parts) WHERE value->>'type'='tool'))) END,
+            \\ (SELECT json_group_array(json_object('role','tool','tool_call_id',value->>'id','content',
+            \\ coalesce(value->>'$.state.content',value->>'$.state.error','Interrupted'))) FROM json_each(parts) WHERE value->>'type'='tool'),null
+            \\ FROM source ORDER BY seq DESC LIMIT 100
+            \\), sized AS (
+            \\ SELECT *,sum(length(cast(body AS blob))+coalesce(length(cast(replies AS blob)),0)) OVER(ORDER BY seq DESC) AS used,
+            \\ sum(coalesce((SELECT length(cast(content AS blob)) FROM message_inputs WHERE id=mid),0)) OVER(ORDER BY seq DESC) AS media_used
+            \\ FROM recent
+            \\)
+            \\SELECT json_group_array(json_object('seq',seq,'used',used)) FROM sized
+        , &.{sid});
+        const rows = try parse([]struct { seq: i64, used: i64 }, a, sized_rows);
+        const stored = db.query(a, "SELECT coalesce(window_seq,-9223372036854775807) FROM origins WHERE session=?", &.{sid}) catch |err| if (err == error.NotFound) "-9223372036854775807" else return err;
+        boundary = try std.fmt.parseInt(i64, stored, 10);
+        var newest: i64 = std.math.minInt(i64);
+        var window_used: i64 = 0;
+        for (rows) |row| {
+            newest = @max(newest, row.seq);
+            if (row.seq >= boundary) window_used = @max(window_used, row.used);
+        }
+        if (rows.len > 0 and boundary > newest) boundary = newest;
+        if (window_used > eff) {
+            const target = @divTrunc(eff * 7, 10);
+            var next: ?i64 = null;
+            for (rows) |row| if (row.used <= target) {
+                next = @min(next orelse row.seq, row.seq);
+            };
+            const advanced = next orelse newest;
+            if (advanced != boundary) {
+                try db.exec("UPDATE origins SET window_seq=? WHERE session=?", &.{ try fmt(a, "{d}", .{advanced}), sid });
+                boundary = advanced;
+            }
+        }
+    }
     return db.query(a,
         \\WITH old AS MATERIALIZED (
         \\ SELECT seq,role,id,data FROM prior WHERE session=?1 AND NOT EXISTS(SELECT 1 FROM messages WHERE session=?1 AND role='compaction') AND role IN ('assistant','user') ORDER BY seq DESC LIMIT 100
@@ -1492,13 +1569,13 @@ fn historyPayload(a: Allocator, sid: Text, model_id: Text, budget: u32, catalog:
         \\), entries AS (
         \\ SELECT -9223372036854775807 AS seq,-1 AS position,json_object('role','system','content',CASE WHEN ?5='' THEN coalesce(info->>'system',?6) ELSE coalesce(info->>'system',?6)||char(10,10)||?5 END) AS entry
         \\ FROM profiles JOIN origins ON profiles.id=agent AND profiles.root=(SELECT directory FROM sessions WHERE id=?1) WHERE session=?1 AND (info->>'system' IS NOT NULL OR agent IN ('build','plan'))
-        \\ UNION ALL SELECT seq,0 AS position,coalesce(request,(SELECT json_object('role',role,'content',json(content)) FROM message_inputs WHERE id=mid AND content IS NOT NULL),json_object('role',role,'content',body)) AS entry FROM sized WHERE used<=CAST(?3 AS INTEGER) AND media_used<=29360128
-        \\ UNION ALL SELECT seq,part.key+1,part.value FROM sized,json_each(replies) AS part WHERE used<=CAST(?3 AS INTEGER) AND media_used<=29360128
+        \\ UNION ALL SELECT seq,0 AS position,coalesce(request,(SELECT json_object('role',role,'content',json(content)) FROM message_inputs WHERE id=mid AND content IS NOT NULL),json_object('role',role,'content',body)) AS entry FROM sized WHERE seq>=?7 AND media_used<=29360128
+        \\ UNION ALL SELECT seq,part.key+1,part.value FROM sized,json_each(replies) AS part WHERE seq>=?7 AND media_used<=29360128
         \\)
         \\SELECT json_patch(json_object('model',?2,'stream',json('true'),'messages',json_group_array(json(entry))),
         \\ CASE WHEN json_array_length(?4)>0 THEN json_object('tools',json(?4)) ELSE '{}' END)
         \\FROM (SELECT * FROM entries ORDER BY seq,position)
-    , &.{ sid, model_id, try fmt(a, "{d}", .{@min(3000000, @max(budget, 131072))}), catalog, context, system_default });
+    , &.{ sid, model_id, try fmt(a, "{d}", .{@min(3000000, @max(budget, 131072))}), catalog, context, system_default, try fmt(a, "{d}", .{boundary}) });
 }
 
 fn insertSession(a: Allocator, sid: Text, title: Text, directory: Text, project: Text, parent_id: ?Text, agent_id: Text, model: Catalog.Ref) !Text {

@@ -55,6 +55,10 @@ pub fn request(a: Allocator, protocol: Protocol, body: Text) !Text {
             system = content;
             continue;
         }
+        if (protocol == .responses and eq(role, "system")) {
+            try output.push(a, .{ .type = "message", .role = "developer", .content = content });
+            continue;
+        }
         const tool = eq(role, "tool");
         const id = str(message, "tool_call_id");
         const name = names.get(id) orelse "";
@@ -65,7 +69,7 @@ pub fn request(a: Allocator, protocol: Protocol, body: Text) !Text {
                 if (eq(str(part, "type"), "text")) {
                     const text = str(part, "text");
                     switch (protocol) {
-                        .responses => try blocks.push(a, .{ .type = "input_text", .text = text }),
+                        .responses => try blocks.push(a, .{ .type = if (eq(role, "assistant")) @as(Text, "output_text") else @as(Text, "input_text"), .text = text }),
                         .gemini => try blocks.push(a, .{ .text = text }),
                         else => try blocks.push(a, .{ .type = "text", .text = text }),
                     }
@@ -84,7 +88,15 @@ pub fn request(a: Allocator, protocol: Protocol, body: Text) !Text {
                     .chat => unreachable,
                 }
             }
-            if (protocol == .gemini) try output.push(a, .{ .role = role, .parts = blocks.values.items }) else try output.push(a, .{ .role = role, .content = blocks.values.items });
+            if (protocol == .gemini) {
+                try output.push(a, .{ .role = role, .parts = blocks.values.items });
+            } else if (protocol == .responses) {
+                if (eq(role, "assistant")) {
+                    try output.push(a, .{ .type = "message", .role = role, .status = "completed", .content = blocks.values.items });
+                } else {
+                    try output.push(a, .{ .type = "message", .role = role, .content = blocks.values.items });
+                }
+            } else try output.push(a, .{ .role = role, .content = blocks.values.items });
             continue;
         }
         switch (protocol) {
@@ -93,7 +105,13 @@ pub fn request(a: Allocator, protocol: Protocol, body: Text) !Text {
             } else if (content.len > 0) try blocks.push(a, .{ .type = "text", .text = content }),
             .responses => if (tool) {
                 try output.push(a, .{ .type = "function_call_output", .call_id = id, .output = content });
-            } else if (content.len > 0) try output.push(a, .{ .role = role, .content = .{.{ .type = if (eq(role, "assistant")) @as(Text, "output_text") else @as(Text, "input_text"), .text = content }} }),
+            } else if (content.len > 0) {
+                if (eq(role, "assistant")) {
+                    try output.push(a, .{ .type = "message", .role = role, .status = "completed", .content = .{.{ .type = "output_text", .text = content }} });
+                } else {
+                    try output.push(a, .{ .type = "message", .role = role, .content = .{.{ .type = "input_text", .text = content }} });
+                }
+            },
             .gemini => if (tool) {
                 try blocks.push(a, .{ .functionResponse = .{ .name = name, .response = .{ .name = name, .content = content } } });
             } else if (content.len > 0) try blocks.push(a, .{ .text = content }),
