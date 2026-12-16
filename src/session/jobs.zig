@@ -60,6 +60,7 @@ const Run = struct {
         }
     }
     fn emit(self: *Run, a: Allocator, started: bool) !void {
+        if (self.mode == .foreground) return; // tool shells surface as tool parts, not shell notes
         const info = self.info;
         const status: Text = if (started) "running" else if (self.state == .cancelled) "killed" else if (self.state == .timeout) "timeout" else "exited";
         const shell = .{ .id = info.shellID, .command = info.command, .status = status, .cwd = self.dir, .shell = self.shell_path, .file = "", .time = info.time, .metadata = .{ .sessionID = info.sessionID }, .exit = self.code };
@@ -136,6 +137,10 @@ pub fn launch(db: Db, a: Allocator, sid: Text, command_text: Text, foreground: b
     if (foreground) {
         vacant.*.?.mode = .foreground;
         vacant.*.?.err_fd = errors[0];
+        for (&pending_bg) |*p| if (p.*) |x| if (eq(x, sid)) {
+            vacant.*.?.mode = .detaching;
+            p.* = null;
+        };
     }
     vacant.*.?.emit(a, true) catch {};
     return handle;
@@ -170,11 +175,23 @@ pub fn route(a: Allocator, req: http.Request) !Text {
     };
     return error.NotFound;
 }
-pub fn background(sid: Text) void {
+var pending_bg: [8]?Text = @splat(null);
+var pending_bg_next: usize = 0;
+pub fn background(db: Db, sid: Text) void {
     for (&runs) |*slot| {
         const job = if (slot.*) |*entry| entry else continue;
         if (job.mode == .foreground and job.state == .running and eq(job.info.sessionID, sid)) job.mode = .detaching;
     }
+    // Requested before the shell launched: detach as soon as it starts.
+    // Only during an active execution (a claim exists); a stray call with
+    // no run under way must not affect the next launch.
+    var buf: [64]u8 = undefined;
+    var scratch = std.heap.FixedBufferAllocator.init(&buf);
+    const active = db.query(scratch.allocator(), "SELECT EXISTS(SELECT 1 FROM claims WHERE session=?)", &.{sid}) catch return;
+    if (std.mem.eql(u8, active, "0")) return;
+    for (pending_bg) |p| if (p) |x| if (eq(x, sid)) return;
+    pending_bg[pending_bg_next % pending_bg.len] = std.heap.page_allocator.dupe(u8, sid) catch return;
+    pending_bg_next += 1;
 }
 
 // The foreground caller owns only the ID. A detached process keeps its own
@@ -185,6 +202,7 @@ pub fn take(a: Allocator, id: Text) !?Text {
         if (!eq(job.info.id, id)) continue;
         if (job.mode == .detaching) {
             job.mode = .background;
+            job.emit(a, true) catch {};
             return try std.json.Stringify.valueAlloc(a, .{ .status = "background", .jobID = id }, .{});
         }
         if (job.state != .reaped) return null;

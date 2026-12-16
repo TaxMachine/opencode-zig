@@ -675,7 +675,7 @@ fn route(a: Allocator, req: http.Request) !Text {
     if (post and eq(action, "synthetic")) return synthetic(a, sid, req.body);
     if (post and eq(action, "prompt")) return admit(a, sid, req.body);
     if (post and eq(action, "background")) {
-        jobs.background(sid);
+        jobs.background(db, sid);
         return "";
     }
     if (post and eq(action, "interrupt")) {

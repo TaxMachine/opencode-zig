@@ -19,7 +19,7 @@ with tempfile.TemporaryDirectory(dir=TMP) as root:
     if kind in line:return
   new=root+'/new';os.mkdir(new)
   assert req(base+'/move',dict(directory='relative'))[0]==400
-  assert req(base+'/prompt',dict(text='go'))[0]==200;until(b'session.shell.started');assert req(base+'/move',dict(directory=new,delivery='queue'))[0]==204
+  assert req(base+'/prompt',dict(text='go'))[0]==200;until(b'session.step.started');assert req(base+'/move',dict(directory=new,delivery='queue'))[0]==204
   assert req(base)[1]['data']['location']['directory']==root;assert req(base+'/inbox')[1]['data'][0]['type']=='move'
   until(b'session.moved');assert req(base)[1]['data']['location']['directory']==new and len(calls)==2;print('queued move delivered after tool continuation; no extra call')
   assert req(base+'/move',dict(directory=root))[0]==204 and req(base)[1]['data']['location']['directory']==root;print('idle move passed')
