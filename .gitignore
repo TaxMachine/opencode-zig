@@ -1,0 +1,6 @@
+out/
+*.db
+*.db-wal
+*.db-shm
+sessions.db*
+__pycache__/

@@ -1,0 +1,93 @@
+const std = @import("std");
+const calls = @import("calls.zig");
+const Allocator = std.mem.Allocator;
+const Text = []const u8;
+const Tool = struct {
+    type: Text = "function",
+    function: struct { name: Text, description: Text, parameters: std.json.Value },
+};
+
+pub fn catalog(a: Allocator, registry: *const @import("registry.zig"), planning: bool, root: Text, browser: bool) !Text {
+    var list: std.ArrayList(Tool) = .empty;
+    const empty = try std.json.parseFromSliceLeaky(std.json.Value, a,
+        \\{"type":"object","properties":{},"additionalProperties":false}
+    , .{});
+    if (registry.goal.active()) try list.append(a, .{ .function = .{ .name = "get_goal", .description = "Show this session's goal, status and budget.", .parameters = empty } });
+    if (registry.goal.active()) try list.append(a, .{ .function = .{ .name = "get_goal_history", .description = "Read session goal history and checkpoints", .parameters = empty } });
+    if (registry.goal.active()) try list.append(a, .{ .function = .{ .name = "goal_checkpoint", .description = "Record progress evidence", .parameters = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"type\": \"object\", \"properties\": {\"evidence\": {\"type\": \"string\"}}}", .{}) } });
+    if (registry.goal.active()) try list.append(a, .{ .function = .{ .name = "update_goal_plan", .description = "Submit a plan or atomic plan_ops (set_task, set_phase, append_decision) at the expected revision.", .parameters = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"type\": \"object\", \"properties\": {\"goal_id\": {\"type\": \"string\"}, \"expected_revision\": {\"type\": \"integer\"}, \"plan\": {\"type\": \"object\"},\"plan_ops\":{\"type\":\"array\",\"items\":{\"type\":\"object\"}},\"revisit_evidence\":{\"type\":\"string\"}}}", .{}) } });
+    if (registry.goal.active()) try list.append(a, .{ .function = .{ .name = "update_goal", .description = "Close the active goal only with verified evidence or a concrete blocker", .parameters = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"type\": \"object\", \"properties\": {\"status\": {\"type\": \"string\"}, \"evidence\": {\"type\": \"string\"}, \"blocker\": {\"type\": \"string\"}}}", .{}) } });
+    if (registry.governor.active()) try list.append(a, .{ .function = .{ .name = "decisions_stats", .description = "Report context and title statistics.", .parameters = empty } });
+    if (registry.governor.active()) {
+        // The plugin's ASK_INPUT schema and description, verbatim.
+        const schema = try std.json.parseFromSliceLeaky(std.json.Value, a,
+            \\{"type":"object","additionalProperties":false,"required":["evidence","questions"],"properties":{"evidence":{"type":"string","description":"The text every question is asked about. Keep it compact."},"questions":{"type":"array","minItems":1,"description":"Typed questions to ask about the evidence.","items":{"type":"object","additionalProperties":false,"required":["name","kind","instructions"],"properties":{"name":{"type":"string","description":"Unique name, echoed on the answer."},"kind":{"type":"string","enum":["predicate","choice","score"]},"instructions":{"type":"string"},"trueCriteria":{"type":"string","description":"predicate only: what makes it true"},"falseCriteria":{"type":"string","description":"predicate only: what makes it false"},"choices":{"type":"array","items":{"type":"string"},"description":"choice only: the values to pick from"},"levels":{"type":"array","items":{"type":"string"},"description":"score only: ordered levels, lowest first"}}}}}}
+        , .{});
+        try list.append(a, .{ .function = .{ .name = "decisions_ask", .description = "Ask one or more typed questions (predicate / choice / score) about a piece of evidence using a cheap decision model. Returns probabilities, not prose. Use this to batch many small judgements in a single step.", .parameters = schema } });
+    }
+    if (registry.context.active()) {
+        for ([_]struct { name: Text, description: Text }{
+            .{ .name = "ctx_stats", .description = "Show indexed sources and byte use" },
+            .{ .name = "ctx_resume", .description = "Recover the recent session and indexed sources" },
+            .{ .name = "ctx_doctor", .description = "Check context index availability" },
+        }) |item| try list.append(a, .{ .function = .{ .name = item.name, .description = item.description, .parameters = empty } });
+        try list.append(a, .{ .function = .{ .name = "ctx_execute", .description = "Run Python or shell in a read-only, offline workspace sandbox. Large results are indexed.", .parameters = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"type\": \"object\", \"properties\": {\"language\": {\"enum\": [\"shell\", \"python\"], \"type\": \"string\"}, \"code\": {\"type\": \"string\"}}, \"required\": [\"language\", \"code\"], \"additionalProperties\": false}", .{}) } });
+        try list.append(a, .{ .function = .{ .name = "ctx_batch", .description = "Run up to twelve isolated shell commands and index large results", .parameters = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"type\": \"object\", \"properties\": {\"commands\": {\"type\": \"array\", \"items\": {\"type\": \"string\"}}}, \"required\": [\"commands\"], \"additionalProperties\": false}", .{}) } });
+        const query = try std.json.parseFromSliceLeaky(std.json.Value, a,
+            \\{"type":"object","properties":{"query":{"type":"string"},"queries":{"type":"array","items":{"type":"string"}},"limit":{"type":"integer","minimum":1,"maximum":20}},"additionalProperties":false}
+        , .{});
+        const index = try std.json.parseFromSliceLeaky(std.json.Value, a,
+            \\{"type":"object","properties":{"source":{"type":"string"},"text":{"type":"string"}},"required":["source","text"],"additionalProperties":false}
+        , .{});
+        try list.append(a, .{ .function = .{ .name = "ctx_search", .description = "Search indexed material in this session.", .parameters = query } });
+        try list.append(a, .{ .function = .{ .name = "ctx_index", .description = "Save text in this session's index for future searches.", .parameters = index } });
+    }
+    try list.append(a, .{ .function = .{ .name = "git_diff", .description = "Read the working diff against HEAD", .parameters = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"type\":\"object\",\"properties\":{},\"required\":[],\"additionalProperties\":false}", .{}) } });
+    try list.append(a, .{ .function = .{ .name = "git_status", .description = "Get the repository status", .parameters = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"type\":\"object\",\"properties\":{},\"required\":[],\"additionalProperties\":false}", .{}) } });
+    try list.append(a, .{ .function = .{ .name = "bash", .description = "Run a shell command in the workspace", .parameters = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"}},\"required\":[\"command\"],\"additionalProperties\":false}", .{}) } });
+    try list.append(a, .{ .function = .{ .name = "edit", .description = "Replace an exact unique substring in a workspace file", .parameters = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"oldString\":{\"type\":\"string\"},\"newString\":{\"type\":\"string\"}},\"required\":[\"path\",\"oldString\",\"newString\"],\"additionalProperties\":false}", .{}) } });
+    try list.append(a, .{ .function = .{ .name = "write", .description = "Write a workspace text file by relative path", .parameters = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"}},\"required\":[\"path\",\"content\"],\"additionalProperties\":false}", .{}) } });
+    try list.append(a, .{ .function = .{ .name = "list", .description = "List a workspace directory, use . for root", .parameters = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"],\"additionalProperties\":false}", .{}) } });
+    try list.append(a, .{ .function = .{ .name = "read", .description = "Read a workspace text file by relative path", .parameters = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"],\"additionalProperties\":false}", .{}) } });
+    if (browser) {
+        const schema = try std.json.parseFromSliceLeaky(std.json.Value, a,
+            \\{"type":"object","properties":{"action":{"type":"object","properties":{"type":{"type":"string"}},"required":["type"]}},"required":["action"]}
+        , .{});
+        try list.append(a, .{ .function = .{ .name = "browser", .description = "Use this session's attached browser. Supply action.type such as tabs.list, tabs.open, snapshot, navigate or click, with explicit tabID for page operations.", .parameters = schema } });
+    }
+    const servers = try @import("mcp.zig").names(a, root);
+    if (servers.len != 0) {
+        const schema = try std.json.parseFromSliceLeaky(std.json.Value, a,
+            \\{"type":"object","properties":{"server":{"type":"string"},"tool":{"type":"string"},"arguments":{"type":"object"}},"required":["server"],"additionalProperties":false}
+        , .{});
+        const description = try std.fmt.allocPrint(a, "Omit tool to discover tools, or provide tool and arguments to call one. Servers: {s}", .{servers});
+        try list.append(a, .{ .function = .{ .name = "mcp", .description = description, .parameters = schema } });
+    }
+    if (planning) {
+        var i: usize = 0;
+        while (i < list.items.len) {
+            if (planTool(list.items[i].function.name)) i += 1 else _ = list.orderedRemove(i);
+        }
+    }
+    return std.json.Stringify.valueAlloc(a, list.items, .{});
+}
+
+// Persist an assistant call and its replies as one indivisible history item. Trimming
+// must never leave a tool reply without its corresponding call in a provider request.
+pub const Group = struct {
+    role: Text = "assistant",
+    content: Text,
+    tool_calls: []const calls.Wire,
+};
+pub const Result = struct {
+    role: Text = "tool",
+    tool_call_id: Text,
+    content: Text,
+};
+
+pub fn planTool(name: Text) bool {
+    for ([_]Text{ "read", "list", "git_status", "git_diff", "ctx_search", "ctx_resume", "ctx_stats", "ctx_doctor", "get_goal", "get_goal_history", "decisions_stats" }) |allowed| {
+        if (std.mem.eql(u8, name, allowed)) return true;
+    }
+    return false;
+}
