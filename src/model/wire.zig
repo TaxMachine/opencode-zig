@@ -93,7 +93,7 @@ pub fn request(a: Allocator, protocol: Protocol, body: Text) !Text {
             } else if (content.len > 0) try blocks.push(a, .{ .type = "text", .text = content }),
             .responses => if (tool) {
                 try output.push(a, .{ .type = "function_call_output", .call_id = id, .output = content });
-            } else if (content.len > 0) try output.push(a, .{ .role = role, .content = content }),
+            } else if (content.len > 0) try output.push(a, .{ .role = role, .content = .{.{ .type = if (eq(role, "assistant")) @as(Text, "output_text") else @as(Text, "input_text"), .text = content }} }),
             .gemini => if (tool) {
                 try blocks.push(a, .{ .functionResponse = .{ .name = name, .response = .{ .name = name, .content = content } } });
             } else if (content.len > 0) try blocks.push(a, .{ .text = content }),

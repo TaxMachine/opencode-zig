@@ -56,6 +56,8 @@ fn parse(comptime T: type, a: Allocator, body: Text) !T {
     return std.json.parseFromSliceLeaky(T, a, if (body.len == 0) "{}" else body, .{ .ignore_unknown_fields = true }) catch return error.Invalid;
 }
 extern fn time(?*i64) i64;
+extern fn mallopt(c_int, c_int) c_int;
+extern fn malloc_trim(usize) c_int;
 var id_last_timestamp: std.atomic.Value(u64) = .init(0);
 var id_counter: std.atomic.Value(u64) = .init(0);
 
@@ -123,6 +125,7 @@ pub fn main(init: std.process.Init) !void {
     const credentials = try fmt(a, "opencode:{s}", .{password});
     const encoder = std.base64.standard.Encoder;
     auth = try fmt(a, "Basic {s}", .{encoder.encode(try a.alloc(u8, encoder.calcSize(credentials.len)), credentials)});
+    _ = mallopt(-8, 2); // M_ARENA_MAX: fewer glibc arenas retain less freed heap
     runtimeIo = init.io;
     uploadDir = try @import("store/discovery.zig").path(a, "XDG_CACHE_HOME", ".cache", "opencode/tmp");
     try provider.init();
@@ -593,14 +596,14 @@ fn route(a: Allocator, req: http.Request) !Text {
             \\ CASE WHEN ?2='asc' THEN seq ELSE -seq END LIMIT ?3 OFFSET ?4
             \\), page AS (SELECT m.rowid AS seq,m.* FROM chosen c JOIN messages m ON c.id=m.id WHERE layer=1),
             \\parts AS (SELECT seq,0 AS pos,json_object('type','text','text',body) AS part FROM page WHERE body!=''
-            \\ UNION ALL SELECT seq,call.key+1,json_object('type','tool','id',call.value->>'id','name',call.value->>'$.function.name',
+            \\ UNION ALL SELECT seq,call.key+1,json_object('type','tool','id',call.value->>'id','name',call.value->>'$.function.name','executed',json('true'),
             \\ 'state',json_object('status',CASE WHEN reply.value->>'content' LIKE '{"error":%' THEN 'error' ELSE 'completed' END,
             \\ 'input',json(CASE WHEN json_valid(call.value->>'$.function.arguments') THEN call.value->>'$.function.arguments' ELSE '{}' END),
-            \\ 'content',json_array(json_object('type','text','text',reply.value->>'content'))))
+            \\ 'content',json_array(json_object('type','text','text',reply.value->>'content')),'time',json_object('created',created,'ran',created,'completed',created)))
             \\ FROM page JOIN spans ON spans.message=page.id,json_each(request,'$.tool_calls') AS call,json_each(replies) AS reply WHERE call.key=reply.key),
             \\ordered AS (SELECT * FROM parts ORDER BY seq,pos),
             \\combined AS (
-            \\ SELECT 1 layer,p.seq,coalesce((SELECT json_set(projection,'$.sessionID',p.session,'$.id',p.id) FROM imported_messages WHERE id=p.id),json_patch(json_object('id',id,'sessionID',session,'type',role,'text',body,'summary',CASE WHEN role='compaction' THEN body END,'status',CASE WHEN role='compaction' THEN 'completed' END,'reason',CASE WHEN role='compaction' THEN 'manual' END,
+            \\ SELECT 1 layer,p.seq,coalesce((SELECT json_set(projection,'$.sessionID',p.session,'$.id',p.id) FROM imported_messages WHERE id=p.id),json_patch(json_object('id',id,'sessionID',session,'type',role,'text',body,'agent',CASE WHEN role='assistant' THEN (SELECT agent FROM origins WHERE session=p.session) END,'finish',CASE WHEN role='assistant' AND EXISTS(SELECT 1 FROM parts WHERE seq=p.seq AND part->>'$.type'='tool') THEN 'tool-calls' WHEN role='assistant' THEN 'stop' END,'model',CASE WHEN role='assistant' THEN coalesce((SELECT json(ref) FROM selections WHERE session=p.session),json_object('id','','providerID','','variant','')) END,'summary',CASE WHEN role='compaction' THEN body END,'status',CASE WHEN role='compaction' THEN 'completed' END,'reason',CASE WHEN role='compaction' THEN 'manual' END,
             \\ 'time',json_object('created',created,'completed',created),'content',json((SELECT json_group_array(json(part)) FROM ordered WHERE ordered.seq=p.seq))),coalesce((SELECT extra FROM message_inputs WHERE id=p.id),'{}'))) AS entry FROM page p
             \\ UNION ALL
             \\ SELECT 0,h.seq,json_set(CASE WHEN h.role='assistant' AND EXISTS(SELECT 1 FROM prior_parts WHERE message_id=h.id)
@@ -796,6 +799,7 @@ fn tick(_: c_int, _: c_short, _: ?*anyopaque) callconv(.c) void {
 }
 var last_slow: i64 = 0;
 var last_beat: i64 = 0;
+var last_trim: i64 = 0;
 fn step() void {
     if (registry.finished.swap(false, .acq_rel)) {
         http.broadcast("{\"type\":\"plugin.updated\"}");
@@ -813,6 +817,10 @@ fn step() void {
     if (now - last_slow >= 1000) {
         last_slow = now;
         mcp.sweep();
+        if (now - last_trim >= 30000) {
+            last_trim = now;
+            _ = malloc_trim(0);
+        }
         if (automation.tick(db) catch false) wake = true;
         if (now - last_beat >= 12000) {
             last_beat = now;
@@ -1459,13 +1467,12 @@ fn historyPayload(a: Allocator, sid: Text, model_id: Text, budget: u32, catalog:
         \\ coalesce(value->>'$.state.content',value->>'$.state.error','Interrupted'))) FROM json_each(parts) WHERE value->>'type'='tool'),null
         \\ FROM source ORDER BY seq DESC LIMIT 100
         \\), sized AS (
-        \\ SELECT *,sum(length(cast(coalesce(request,body) AS blob))+coalesce(length(cast(replies AS blob)),0)) OVER(ORDER BY seq DESC) AS used,
+        \\ SELECT *,sum(length(cast(body AS blob))+coalesce(length(cast(replies AS blob)),0)) OVER(ORDER BY seq DESC) AS used,
         \\ sum(coalesce((SELECT length(cast(content AS blob)) FROM message_inputs WHERE id=mid),0)) OVER(ORDER BY seq DESC) AS media_used
         \\ FROM recent
         \\), entries AS (
-        \\ SELECT -9223372036854775807 AS seq,-1 AS position,json_object('role','system','content',coalesce(info->>'system',?6)) AS entry
+        \\ SELECT -9223372036854775807 AS seq,-1 AS position,json_object('role','system','content',CASE WHEN ?5='' THEN coalesce(info->>'system',?6) ELSE coalesce(info->>'system',?6)||char(10,10)||?5 END) AS entry
         \\ FROM profiles JOIN origins ON profiles.id=agent AND profiles.root=(SELECT directory FROM sessions WHERE id=?1) WHERE session=?1 AND (info->>'system' IS NOT NULL OR agent IN ('build','plan'))
-        \\ UNION ALL SELECT -9223372036854775807 AS seq,0 AS position,json_object('role','user','content',?5) AS entry WHERE ?5!=''
         \\ UNION ALL SELECT seq,0 AS position,coalesce(request,(SELECT json_object('role',role,'content',json(content)) FROM message_inputs WHERE id=mid AND content IS NOT NULL),json_object('role',role,'content',body)) AS entry FROM sized WHERE used<=CAST(?3 AS INTEGER) AND media_used<=29360128
         \\ UNION ALL SELECT seq,part.key+1,part.value FROM sized,json_each(replies) AS part WHERE used<=CAST(?3 AS INTEGER) AND media_used<=29360128
         \\)
