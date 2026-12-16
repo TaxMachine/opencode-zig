@@ -57,7 +57,7 @@ pub fn compact(a: Allocator, db: Database, raw: Text, ids: Text) !Text {
         \\  ELSE coalesce((SELECT j.key FROM json_each(model,'$.api') j WHERE j.key IN (SELECT wire FROM supported) LIMIT 1),recommended)
         \\ END AS wire FROM entries
         \\)
-        \\SELECT json_group_array(json_object('provider',provider,'id',id,'name',coalesce(model->>'name',id),
+        \\SELECT json_group_array(json_object('provider',provider,'providerName',coalesce(p->>'name',provider),'id',id,'name',coalesce(model->>'name',id),
         \\ 'kind',kind,'wire',wire,'price',coalesce(model->>'$.cost.text.input.price',model->>'$.cost.input',-1),
         \\ 'base',coalesce(json_extract(model,'$.api.'||wire||'.base_url'),model->>'$.provider.api',p->>'api',''),
         \\ 'package',coalesce(json_extract(model,'$.api.'||wire||'.sdk.opencodeai'),''),

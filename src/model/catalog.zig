@@ -322,7 +322,7 @@ pub const builtin = [_]Builtin{
     .{ .id = "groq", .key = "GROQ_API_KEY", .host = "api.groq.com" },
     .{ .id = "xai", .key = "XAI_API_KEY", .host = "api.x.ai" },
 };
-const Entry = struct { kind: Text, provider: Text, id: Text, name: Text, wire: Text, price: f64, base: Text, package: Text, limits: ?Value = null, reasoning: ?Value = null, cost: ?Value = null, family: ?Text = null, status: ?Text = null, release: ?Text = null };
+const Entry = struct { kind: Text, provider: Text, id: Text, name: Text, providerName: ?Text = null, wire: Text, price: f64, base: Text, package: Text, limits: ?Value = null, reasoning: ?Value = null, cost: ?Value = null, family: ?Text = null, status: ?Text = null, release: ?Text = null };
 fn protocol(name: Text) ?Protocol {
     if (eq(name, "messages") or eq(name, "anthropic") or std.mem.endsWith(u8, name, "/anthropic") or std.mem.endsWith(u8, name, "/messages")) return .messages;
     if (eq(name, "responses") or std.mem.endsWith(u8, name, "/responses")) return .responses;
@@ -465,7 +465,7 @@ fn discover(io: std.Io, a: Allocator, tmp: Allocator, override: ?Text, accounts:
                 const media_cost = normalizedCost(a, item.cost orelse .null) catch Value{ .array = std.json.Array.init(a) };
                 const media_settings = settingsValue(a, baseOf(media.endpoint, item.wire, item.id)) catch .null;
                 const media_time = timeValue(a, item.release) catch .null;
-                try builder.add(.{ .type = item.kind, .id = item.id, .modelID = item.id, .name = item.name, .providerID = item.provider, .package = item.package, .variants = .{ .array = .init(a) }, .cost = media_cost, .family = item.family, .status = item.status orelse "active", .settings = media_settings, .time = media_time }, media, item.provider);
+                try builder.add(.{ .type = item.kind, .id = item.id, .modelID = item.id, .name = item.name, .providerID = item.provider, .package = item.package, .variants = .{ .array = .init(a) }, .cost = media_cost, .family = item.family, .status = item.status orelse "active", .settings = media_settings, .time = media_time }, media, item.providerName orelse item.provider);
                 continue;
             }
             const wire = protocol(item.wire) orelse continue;
@@ -474,7 +474,7 @@ fn discover(io: std.Io, a: Allocator, tmp: Allocator, override: ?Text, accounts:
             const cost = normalizedCost(a, item.cost orelse .null) catch Value{ .array = std.json.Array.init(a) };
             const settings = settingsValue(a, baseOf(route.endpoint, item.wire, item.id)) catch .null;
             const time = timeValue(a, item.release) catch .null;
-            try builder.add(.{ .id = item.id, .modelID = item.id, .name = item.name, .providerID = item.provider, .package = item.package, .limit = item.limits, .variants = generated, .cost = cost, .family = item.family, .status = item.status orelse "active", .settings = settings, .time = time }, route, item.provider);
+            try builder.add(.{ .id = item.id, .modelID = item.id, .name = item.name, .providerID = item.provider, .package = item.package, .limit = item.limits, .variants = generated, .cost = cost, .family = item.family, .status = item.status orelse "active", .settings = settings, .time = time }, route, item.providerName orelse item.provider);
         }
     }
     try addConfigured(&builder, tmp, config, localKeys, auth, false);

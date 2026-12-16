@@ -180,8 +180,12 @@ pub fn route(db: Db, a: Allocator, req: http.Request, models: anytype) !Text {
     if (std.mem.startsWith(u8, req.path, "/api/credential")) return accounts(db, a, req);
     if (eq(req.path, "/api/integration")) {
         var list: std.ArrayList(std.json.Value) = .empty;
-        for (models.providers) |p| try list.append(a, try info(db, a, p.id, p.name));
+        for (models.providers) |p| {
+            if (eq(p.id, "opencode-go")) continue; // Go rides the OpenCode integration itself
+            try list.append(a, try info(db, a, p.id, p.name));
+        }
         for (@import("../model/catalog.zig").builtin) |item| {
+            if (eq(item.id, "opencode-go")) continue;
             for (models.providers) |p| {
                 if (eq(p.id, item.id)) break;
             } else try list.append(a, try info(db, a, item.id, item.id));
