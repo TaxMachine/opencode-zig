@@ -25,5 +25,6 @@ host APIs:
   host persists goal state and exposes the goal tools.
 
 If a guest is missing, fails to load, or errors, routing falls back to
-the previous behaviour (base model, no elision, native governor text
-transforms for oversized inputs) rather than failing the session.
+the previous behaviour (base model, no elision) rather than failing the
+session. Oversized governor inputs are truncated by the host before
+dispatch; the guest is the only implementation of the transforms.
