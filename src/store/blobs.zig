@@ -15,14 +15,14 @@ pub fn init(db: Db, a: Allocator) !void {
     if (std.mem.eql(u8, attached, "1")) {
         const tables = try db.query(a, "SELECT count(*) FROM original.sqlite_schema WHERE name IN ('blob','blob_v2','blob_ref_v2')", &.{});
         if (std.mem.eql(u8, tables, "3")) {
-            try db.exec("CREATE TEMP VIEW source_data AS SELECT hash,data FROM original.blob", &.{});
+            try db.exec("CREATE TEMP VIEW source_data AS SELECT hash,data FROM original.blob UNION SELECT hash,data FROM binary_data", &.{});
             try db.exec("CREATE TEMP VIEW source_uploads AS SELECT id,hash,mime,bytes,session_id,name,metadata,time_created,time_updated FROM original.blob_v2", &.{});
-            try db.exec("CREATE TEMP VIEW referenced AS SELECT blob_id FROM original.blob_ref_v2", &.{});
+            try db.exec("CREATE TEMP VIEW referenced AS SELECT blob_id FROM original.blob_ref_v2 UNION SELECT id FROM uploads", &.{});
         }
     }
-    try db.exec("CREATE TEMP VIEW IF NOT EXISTS source_data AS SELECT hash,data FROM binary_data WHERE 0", &.{});
+    try db.exec("CREATE TEMP VIEW IF NOT EXISTS source_data AS SELECT hash,data FROM binary_data", &.{});
     try db.exec("CREATE TEMP VIEW IF NOT EXISTS source_uploads AS SELECT * FROM uploads WHERE 0", &.{});
-    try db.exec("CREATE TEMP VIEW IF NOT EXISTS referenced AS SELECT id AS blob_id FROM uploads WHERE 0", &.{});
+    try db.exec("CREATE TEMP VIEW IF NOT EXISTS referenced AS SELECT id AS blob_id FROM uploads", &.{});
     try db.exec("CREATE TEMP VIEW assets AS SELECT * FROM uploads UNION ALL SELECT * FROM source_uploads WHERE id NOT IN (SELECT id FROM removed_blobs) AND id NOT IN (SELECT id FROM uploads)", &.{});
 }
 const info =
