@@ -1539,7 +1539,7 @@ fn historyPayload(a: Allocator, sid: Text, model_id: Text, budget: u32, catalog:
             \\ json_object('name',value->>'name','arguments',coalesce(value->>'$.state.input','{}')))) FROM json_each(parts) WHERE value->>'type'='tool'))) END,
             \\ (SELECT json_group_array(json_object('role','tool','tool_call_id',value->>'id','content',
             \\ coalesce(value->>'$.state.content',value->>'$.state.error','Interrupted'))) FROM json_each(parts) WHERE value->>'type'='tool'),null
-            \\ FROM source ORDER BY seq DESC LIMIT 100
+            \\ FROM source
             \\), sized AS (
             \\ SELECT *,sum(length(cast(body AS blob))+coalesce(length(cast(replies AS blob)),0)) OVER(ORDER BY seq DESC) AS used,
             \\ sum(coalesce((SELECT length(cast(content AS blob)) FROM message_inputs WHERE id=mid),0)) OVER(ORDER BY seq DESC) AS media_used
@@ -1589,7 +1589,7 @@ fn historyPayload(a: Allocator, sid: Text, model_id: Text, budget: u32, catalog:
         \\ json_object('name',value->>'name','arguments',coalesce(value->>'$.state.input','{}')))) FROM json_each(parts) WHERE value->>'type'='tool'))) END,
         \\ (SELECT json_group_array(json_object('role','tool','tool_call_id',value->>'id','content',
         \\ coalesce(value->>'$.state.content',value->>'$.state.error','Interrupted'))) FROM json_each(parts) WHERE value->>'type'='tool'),null
-        \\ FROM source ORDER BY seq DESC LIMIT 100
+        \\ FROM source
         \\), sized AS (
         \\ SELECT *,sum(length(cast(body AS blob))+coalesce(length(cast(replies AS blob)),0)) OVER(ORDER BY seq DESC) AS used,
         \\ sum(coalesce((SELECT length(cast(content AS blob)) FROM message_inputs WHERE id=mid),0)) OVER(ORDER BY seq DESC) AS media_used
