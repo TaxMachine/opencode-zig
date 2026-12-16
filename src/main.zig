@@ -597,7 +597,7 @@ fn route(a: Allocator, req: http.Request) !Text {
             \\ CASE WHEN ?2='asc' THEN seq ELSE -seq END LIMIT ?3 OFFSET ?4
             \\), page AS (SELECT m.rowid AS seq,m.* FROM chosen c JOIN messages m ON c.id=m.id WHERE layer=1),
             \\parts AS (SELECT seq,0 AS pos,json_object('type','reasoning','text',spans.reasoning,'time',json_object('created',created,'completed',created)) AS part FROM page JOIN spans ON spans.message=page.id WHERE coalesce(spans.reasoning,'')!=''
-            \\ UNION ALL SELECT seq,CASE WHEN coalesce(spans.reasoning,'')!='' THEN 1 ELSE 0 END AS pos,json_object('type',CASE WHEN spans.message IS NOT NULL THEN 'reasoning' ELSE 'text' END,'text',body,'time',json_object('created',created,'completed',created)) AS part FROM page LEFT JOIN spans ON spans.message=page.id WHERE body!=''
+            \\ UNION ALL SELECT seq,CASE WHEN coalesce(spans.reasoning,'')!='' THEN 1 ELSE 0 END AS pos,json_object('type','text','text',body) AS part FROM page LEFT JOIN spans ON spans.message=page.id WHERE body!='' AND spans.message IS NULL
             \\ UNION ALL SELECT seq,call.key+1+CASE WHEN coalesce(spans.reasoning,'')!='' THEN 1 ELSE 0 END,json_object('type','tool','id',call.value->>'id','name',call.value->>'$.function.name','executed',json('true'),
             \\ 'state',json_object('status',CASE WHEN reply.value->>'content' LIKE '{"error":%' THEN 'error' ELSE 'completed' END,
             \\ 'input',json(CASE WHEN json_valid(call.value->>'$.function.arguments') THEN call.value->>'$.function.arguments' ELSE '{}' END),
