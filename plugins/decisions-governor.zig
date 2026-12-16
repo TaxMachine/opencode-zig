@@ -897,7 +897,7 @@ fn routeStep(a: Allocator, env: Value) !Value {
             break;
         }
     }
-    const cap: i64 = @min(@as(i64, 262144), @max(@as(i64, 65536), @as(i64, @intCast(opts.compaction.keepRecent)) * 8192 + @as(i64, @intCast(opts.compaction.minTokens)) * 4));
+    const cap: i64 = @min(@as(i64, 131072), @max(@as(i64, 65536), @as(i64, @intCast(opts.compaction.keepRecent)) * 8192 + @as(i64, @intCast(opts.compaction.minTokens)) * 4));
     var done: std.json.ObjectMap = .empty;
     try done.put(a, "providerID", field(pick, "providerID"));
     try done.put(a, "id", field(pick, "id"));

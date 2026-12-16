@@ -941,6 +941,34 @@ fn bootResume(a: Allocator, sid: Text) !void {
     http.broadcast(note.event);
 }
 
+// Freeze the tool catalog for an execution: MCP servers connect and the
+// browser bridge comes and goes asynchronously, and a catalog that
+// changes mid-execution diverges the prompt prefix and forfeits the
+// whole cached history on every step. The claim marks execution
+// lifetime; a 10-minute age cap refreshes stuck claims.
+const CatalogSlot = struct { sid: ?Text = null, text: Text = "", at: i64 = 0 };
+var catalog_slots: [8]CatalogSlot = @splat(.{});
+var catalog_next: usize = 0;
+fn catalogFrozen(a: Allocator, sid: Text, planning: bool, directory: Text) !Text {
+    const now = http.nowMs();
+    for (&catalog_slots) |*slot| {
+        if (slot.sid) |held| {
+            if (!eq(held, sid) or now - slot.at >= 600000) continue;
+            const active = db.query(a, "SELECT EXISTS(SELECT 1 FROM claims WHERE session=?)", &.{sid}) catch "0";
+            if (eq(active, "1")) return slot.text;
+        }
+    }
+    const built = try agent.catalog(a, &registry, planning, directory, browser.available(sid));
+    const slot = &catalog_slots[catalog_next % catalog_slots.len];
+    catalog_next += 1;
+    if (slot.sid) |held| std.heap.page_allocator.free(held);
+    if (slot.text.len > 0) std.heap.page_allocator.free(slot.text);
+    slot.sid = try std.heap.page_allocator.dupe(u8, sid);
+    slot.text = try std.heap.page_allocator.dupe(u8, built);
+    slot.at = now;
+    return slot.text;
+}
+
 fn failStart(a: Allocator, sid: Text, err: anyerror) void {
     std.log.err("start {s}: {t}", .{ sid, err });
     const Failure = @import("model/provider.zig").Failure;
@@ -1034,7 +1062,7 @@ fn start(sid: Text, recover: ?Text) !*Job {
     , &.{sid});
     job.last_step = job.compaction == null and eq(last, "1");
     try mcp.ensure(db, directory);
-    const catalog = if (job.last_step) "[]" else try agent.catalog(a, &registry, job.workspace.planning, directory, browser.available(sid));
+    const catalog = if (job.last_step) "[]" else try catalogFrozen(a, sid, job.workspace.planning, directory);
     const snapshot = if (job.compaction == null) try instructions.snapshot(db, a, sid, true) else "";
     const context = if (job.last_step) try std.mem.concat(a, u8, &.{ snapshot, "\nThis is the last step. Answer with the information already gathered; do not call tools." }) else snapshot;
     const payload = try historyPayload(a, sid, job.route.modelID, budget, catalog, context);
