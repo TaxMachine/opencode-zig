@@ -347,7 +347,7 @@ fn route(a: Allocator, req: http.Request) !Text {
     if (get and eq(path, "/api/command")) {
         var list: std.ArrayList(@TypeOf(commands[0])) = .empty;
         for (commands, 0..) |entry, i| {
-            const active = if (i < 5 or i == 7 or i == 8) registry.goal.active() else if (i < 7) registry.context.active() else registry.governor.active();
+            const active = if (i < 5 or i == 7 or i == 8) registry.get("goal").active() else if (i < 7) registry.get("context-mode").active() else registry.get("decisions-governor").active();
             if (active) try list.append(a, entry);
         }
         const extra = try db.query(a, "SELECT json_group_array(json_object('name',name,'description',description)) FROM command_templates WHERE root=?", &.{try files.directory(a, req)});
@@ -662,7 +662,7 @@ fn route(a: Allocator, req: http.Request) !Text {
         const catalog = try agent.catalog(a, &registry, planning, directory, browser.available(sid));
         return occupancy.read(db, a, req, sid, eq(action, "context/raw"), ref, limit, catalog);
     }
-    if (std.mem.startsWith(u8, action, "context/") and !registry.context.active()) return error.NotFound;
+    if (std.mem.startsWith(u8, action, "context/") and !registry.get("context-mode").active()) return error.NotFound;
     if (get and eq(action, "context/stats")) return contextMode.stats(db, a, sid);
     if (get and eq(action, "context/resume")) return contextMode.resumeSession(db, a, sid);
     if (req.method == .delete and eq(action, "context/index")) {
@@ -886,7 +886,7 @@ fn start(sid: Text, recover: ?Text) !*Job {
         }
         break :blk .null;
     };
-    if (registry.goal.active()) job.goal_id = try db.query(a, "SELECT CASE WHEN goal->>'state'=1 THEN goal->>'id' ELSE '' END FROM sessions WHERE id=?", &.{sid});
+    if (registry.get("goal").active()) job.goal_id = try db.query(a, "SELECT CASE WHEN goal->>'state'=1 THEN goal->>'id' ELSE '' END FROM sessions WHERE id=?", &.{sid});
     job.id = if (recover) |id| try a.dupe(u8, id) else try identifier(a, "msg_", null);
     try db.exec("BEGIN", &.{});
     errdefer rollback();
@@ -921,7 +921,7 @@ fn start(sid: Text, recover: ?Text) !*Job {
     // Pin the source boundary before the first local continuation. New messages
     // in the original service belong to its own branch after this point.
     try db.exec("UPDATE origins SET cutoff=coalesce((SELECT max(seq) FROM prior WHERE session=?1),-1) WHERE session=?1 AND cutoff IS NULL", &.{sid});
-    const budget = registry.context.run(.{ 0, 262144, governor.historyCap(), 0 }) catch 262144;
+    const budget = registry.get("context-mode").run(.{ 0, 262144, governor.historyCap(), 0 }) catch 262144;
     job.workspace.planning = eq(try db.query(a, "SELECT coalesce((SELECT agent FROM origins WHERE session=?),'build')", &.{sid}), "plan");
     const directory = try db.query(a, "SELECT directory FROM sessions WHERE id=?", &.{sid});
     try profiles.ensure(runtimeIo, db, a, directory);
@@ -998,7 +998,7 @@ fn finish(job: *Job) !void {
     // Preserve tool replies in the transcript, but release the continuation
     // claim before dispatch can spend another step on an exhausted goal.
     if (exhausted and results.len > 0) try db.exec("DELETE FROM claims WHERE session=?", &.{job.session});
-    if (job.calls.count == 0 and registry.goal.active()) try goalIdle(job, answer);
+    if (job.calls.count == 0 and registry.get("goal").active()) try goalIdle(job, answer);
     const report = if ((results.len == 0 or exhausted) and !job.interrupted.load(.acquire)) try childReport(job, answer) else null;
     try db.exec("COMMIT", &.{});
     const a = job.arena.allocator();
@@ -1125,7 +1125,7 @@ fn commandResult(a: Allocator, sid: Text, name: Text, text: Text) anyerror!Text 
     }
     for (commands[0..5], 0..) |entry, i| {
         if (!eq(name, entry.name)) continue;
-        if (!registry.goal.active()) return error.NotFound;
+        if (!registry.get("goal").active()) return error.NotFound;
         if (i == 0 and text.len == 0) return goalRequest(a, sid, null);
         const actions = [_]Text{ "create", "pause", "resume", "complete", "cancel" };
         const payload = try json(a, .{ .action = actions[i], .objective = text, .auto = i == 0, .evidence = if (i == 3) text else "" });
@@ -1134,10 +1134,10 @@ fn commandResult(a: Allocator, sid: Text, name: Text, text: Text) anyerror!Text 
         return fmt(a, "Goal ({s}): {s}", .{ labels[state.state], state.objective });
     }
     if (eq(name, "decisions-stats")) {
-        if (!registry.governor.active()) return error.NotFound;
+        if (!registry.get("decisions-governor").active()) return error.NotFound;
         return db.query(a, "SELECT json_object('oracleCalls',coalesce((SELECT calls FROM judgments WHERE session=?1),0),'elidedBytes',coalesce((SELECT elided FROM judgments WHERE session=?1),0),'messages',count(*),'historyBytes',coalesce(sum(length(cast(body as blob))),0),'titlesGenerated',coalesce((SELECT titles FROM savings WHERE session=?1),0),'historyBytesOmitted',coalesce((SELECT dropped FROM savings WHERE session=?1),0)) FROM messages WHERE session=?1", &.{sid});
     }
-    if (!registry.context.active()) return error.NotFound;
+    if (!registry.get("context-mode").active()) return error.NotFound;
     if (text.len == 0) return error.Invalid;
     if (eq(name, "ctx-index")) {
         try contextMode.index(db, sid, "command", text);
@@ -1147,23 +1147,31 @@ fn commandResult(a: Allocator, sid: Text, name: Text, text: Text) anyerror!Text 
     return error.NotFound;
 }
 fn search(a: Allocator, sid: Text, terms: Text, count: u32) !Text {
-    const limit = try registry.context.run(.{ 2, 0, 0, count });
+    const limit = try registry.get("context-mode").run(.{ 2, 0, 0, count });
     if (limit > 20) return error.Invalid;
+    const match_expr = blk: {
+        if (registry.get("context-mode").active() and terms.len <= 262144) {
+            if (registry.get("context-mode").callText(a, 10, terms, "")) |built| {
+                if (built.len > 0) break :blk built;
+            } else |_| {}
+        }
+        break :blk terms;
+    };
     return db.query(a,
         \\WITH hits AS MATERIALIZED (SELECT source,snippet(documents,2,'','','...',40) AS excerpt FROM documents WHERE documents MATCH ? AND session=? ORDER BY rank LIMIT ?)
         \\SELECT json_group_array(json_object('source',source,'text',excerpt)) FROM hits
-    , &.{ terms, sid, try fmt(a, "{d}", .{limit}) });
+    , &.{ match_expr, sid, try fmt(a, "{d}", .{limit}) });
 }
 
 fn pluginCall(a: Allocator, sid: Text, call: agentCall.Wire) !Text {
     const name = call.function.name;
     const args = call.function.arguments;
-    if (registry.context.active()) {
+    if (registry.get("context-mode").active()) {
         if (eq(name, "ctx_stats")) return contextMode.stats(db, a, sid);
         if (eq(name, "ctx_resume")) return contextMode.resumeSession(db, a, sid);
         if (eq(name, "ctx_doctor")) return db.query(a, "SELECT json_object('fts5',sqlite_compileoption_used('ENABLE_FTS5'),'sqlite',sqlite_version(),'indexed',count(*)) FROM documents WHERE session=?", &.{sid});
     }
-    if (eq(name, "ctx_search") and registry.context.active()) {
+    if (eq(name, "ctx_search") and registry.get("context-mode").active()) {
         const q = try parse(struct { query: ?Text = null, queries: []const Text = &.{}, limit: u32 = 5 }, a, args);
         if (q.query) |term| return search(a, sid, term, q.limit);
         if (q.queries.len == 0 or q.queries.len > 20) return error.Invalid;
@@ -1171,7 +1179,7 @@ fn pluginCall(a: Allocator, sid: Text, call: agentCall.Wire) !Text {
         for (q.queries) |term| try hits.append(a, try parse(std.json.Value, a, try search(a, sid, term, q.limit)));
         return json(a, hits.items);
     }
-    if (eq(name, "ctx_index") and registry.context.active()) {
+    if (eq(name, "ctx_index") and registry.get("context-mode").active()) {
         const doc = try parse(struct { source: Text, text: Text }, a, args);
         if (doc.text.len == 0 or doc.source.len == 0) return error.Invalid;
         try contextMode.index(db, sid, doc.source, doc.text);

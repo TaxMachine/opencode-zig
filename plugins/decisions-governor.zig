@@ -233,7 +233,163 @@ export fn invoke2(op: u32, p1: u32, l1: u32, p2: u32, l2: u32) u64 {
             const value = looseObject(a, s1) orelse break :blk "";
             break :blk std.json.Stringify.valueAlloc(a, value, .{}) catch "";
         },
+        30 => blk: {
+            const input = std.json.parseFromSliceLeaky(Value, a, s1, .{}) catch break :blk "{\"invalid\":\"Expected an object with evidence and questions.\"}";
+            const parsed = parseAsk(a, input) catch break :blk "{\"invalid\":\"Expected an object with evidence and questions.\"}";
+            break :blk switch (parsed) {
+                .invalid => |msg| blk2: {
+                    var wrap: std.json.ObjectMap = .empty;
+                    wrap.put(a, "invalid", .{ .string = msg }) catch break :blk2 "";
+                    const value: Value = .{ .object = wrap };
+                    break :blk2 std.json.Stringify.valueAlloc(a, value, .{}) catch "";
+                },
+                .ok => |ask| blk2: {
+                    var env: std.json.ObjectMap = .empty;
+                    env.put(a, "evidence", .{ .string = ask.evidence }) catch break :blk2 "";
+                    env.put(a, "questions", ask.questions) catch break :blk2 "";
+                    var wrap: std.json.ObjectMap = .empty;
+                    wrap.put(a, "ok", .{ .object = env }) catch break :blk2 "";
+                    const value: Value = .{ .object = wrap };
+                    break :blk2 std.json.Stringify.valueAlloc(a, value, .{}) catch "";
+                },
+            };
+        },
+        31 => blk: {
+            const questions = std.json.parseFromSliceLeaky(Value, a, s1, .{}) catch break :blk "";
+            const wire = std.json.parseFromSliceLeaky(Value, a, s2, .{}) catch break :blk "";
+            break :blk publicAnswers(a, questions, wire) catch "";
+        },
         else => "",
     };
     return (@as(u64, @intCast(out.len)) << 32) | @as(u64, @intCast(@intFromPtr(out.ptr)));
+}
+const Ask = union(enum) {
+    invalid: Text,
+    ok: struct { evidence: Text, questions: Value },
+};
+
+/// The decisions_ask arguments, validated in the plugin's order and with its
+/// messages. Questions come out in the decision API's wire shape.
+fn parseAsk(a: Allocator, input: Value) !Ask {
+    if (input != .object) return .{ .invalid = "Expected an object with evidence and questions." };
+    const evidence = field(input, "evidence");
+    if (evidence != .string or std.mem.trim(u8, evidence.string, " \t\n\r").len == 0) return .{ .invalid = "`evidence` must be a non-empty string." };
+    const questions = field(input, "questions");
+    if (questions != .array or questions.array.items.len == 0) return .{ .invalid = "`questions` must be a non-empty array." };
+    var wire: std.json.ObjectMap = .empty;
+    for (questions.array.items) |raw| {
+        const name = field(raw, "name");
+        const instructions = field(raw, "instructions");
+        if (name != .string or instructions != .string) return .{ .invalid = "Each question needs `name` and `instructions` strings." };
+        const kind = field(raw, "kind");
+        const known = kind == .string;
+        var question: std.json.ObjectMap = .empty;
+        if (known and std.mem.eql(u8, kind.string, "predicate")) {
+            var criteria: std.json.ObjectMap = .empty;
+            for ([_][]const u8{ "trueCriteria", "falseCriteria" }, [_][]const u8{ "true", "false" }) |from, to| {
+                if (field(raw, from) == .string) try criteria.put(a, to, field(raw, from));
+            }
+            try question.put(a, "type", .{ .string = "noul" });
+            try question.put(a, "instructions", instructions);
+            if (criteria.count() > 0) try question.put(a, "criteria", .{ .object = criteria });
+        } else if (known and std.mem.eql(u8, kind.string, "choice")) {
+            const choices = field(raw, "choices");
+            if (choices != .array or choices.array.items.len == 0) return .{ .invalid = try std.fmt.allocPrint(a, "Choice question \"{s}\" needs a non-empty `choices` array.", .{name.string}) };
+            // Each allowed value maps to an empty description.
+            var criteria: std.json.ObjectMap = .empty;
+            for (choices.array.items) |choice_value| {
+                if (choice_value == .string) try criteria.put(a, choice_value.string, .{ .string = "" });
+            }
+            try question.put(a, "type", .{ .string = "choice" });
+            try question.put(a, "instructions", instructions);
+            try question.put(a, "criteria", .{ .object = criteria });
+        } else if (known and std.mem.eql(u8, kind.string, "score")) {
+            const levels = field(raw, "levels");
+            if (levels != .array or levels.array.items.len == 0) return .{ .invalid = try std.fmt.allocPrint(a, "Score question \"{s}\" needs a non-empty `levels` array.", .{name.string}) };
+            var criteria: std.json.Array = .init(a);
+            for (levels.array.items) |level| {
+                if (level == .string) try criteria.append(level);
+            }
+            try question.put(a, "type", .{ .string = "score" });
+            try question.put(a, "instructions", instructions);
+            try question.put(a, "criteria", .{ .array = criteria });
+        } else return .{ .invalid = try std.fmt.allocPrint(a, "Unknown question kind \"{s}\".", .{shown(a, kind)}) };
+        try wire.put(a, name.string, .{ .object = question });
+    }
+    return .{ .ok = .{ .evidence = evidence.string, .questions = .{ .object = wire } } };
+}
+
+fn shown(a: Allocator, v: Value) Text {
+    return switch (v) {
+        .string => |s| s,
+        .null => "undefined",
+        else => quoted(a, v),
+    };
+}
+
+const Weighted = struct { value: Value, rank: f64, label: Text = "", probability: Value };
+fn byRank(_: void, x: Weighted, y: Weighted) bool {
+    return x.rank < y.rank;
+}
+
+fn publicAnswers(a: Allocator, questions: Value, wire: Value) !Text {
+    const answers = field(wire, "answers");
+    var list: std.json.Array = .init(a);
+    var it = questions.object.iterator();
+    while (it.next()) |entry| {
+        const name = entry.key_ptr.*;
+        const given = field(answers, name);
+        const kind = textOf(field(given, "type"));
+        const choice = std.mem.eql(u8, kind, "choice");
+        var answer: std.json.ObjectMap = .empty;
+        try answer.put(a, "name", .{ .string = name });
+        if (std.mem.eql(u8, kind, "noul")) {
+            try answer.put(a, "type", .{ .string = "predicate" });
+            try answer.put(a, "probability", field(given, "noul"));
+        } else if (choice or std.mem.eql(u8, kind, "score")) {
+            const allowed = try optionsOf(a, entry.value_ptr.*);
+            var weighted: std.ArrayList(Weighted) = .empty;
+            const probabilities = field(given, "probabilities");
+            if (probabilities == .object) {
+                var pit = probabilities.object.iterator();
+                while (pit.next()) |p| {
+                    var label: Text = p.key_ptr.*;
+                    // Choices are keyed by their value and ranked as listed;
+                    // score levels are keyed by their index.
+                    const rank = if (choice) @as(f64, @floatFromInt(blk: {
+                        for (allowed, 0..) |option, index| {
+                            if (std.mem.eql(u8, option, label)) break :blk index;
+                        }
+                        break :blk allowed.len;
+                    })) else std.fmt.parseFloat(f64, label) catch std.math.nan(f64);
+                    if (!choice and rank >= 0 and rank == @trunc(rank) and rank < @as(f64, @floatFromInt(allowed.len))) label = allowed[@intFromFloat(rank)];
+                    try weighted.append(a, .{ .value = if (choice) .{ .string = label } else .{ .float = rank }, .rank = rank, .label = label, .probability = p.value_ptr.* });
+                }
+            }
+            std.sort.insertion(Weighted, weighted.items, {}, byRank);
+            var ordered: std.json.Array = .init(a);
+            for (weighted.items) |w| {
+                var item: std.json.ObjectMap = .empty;
+                try item.put(a, "value", w.value);
+                if (!choice) try item.put(a, "label", .{ .string = w.label });
+                try item.put(a, "probability", w.probability);
+                try ordered.append(.{ .object = item });
+            }
+            const confidence = field(given, "confidence");
+            try answer.put(a, "type", .{ .string = kind });
+            try answer.put(a, if (choice) "choice" else "score", field(given, kind));
+            try answer.put(a, "probabilities", .{ .array = ordered });
+            if (confidence == .float or confidence == .integer) try answer.put(a, "confidence", confidence);
+        } else {
+            // A question the model declined, or that was never answered.
+            try answer.put(a, "type", .{ .string = "error" });
+            try answer.put(a, "reason", .{ .string = "refusal" });
+            if (field(given, "message") == .string) try answer.put(a, "message", field(given, "message"));
+        }
+        try list.append(.{ .object = answer });
+    }
+    var wrapped: std.json.ObjectMap = .empty;
+    try wrapped.put(a, "answers", .{ .array = list });
+    const value: Value = .{ .object = wrapped };
+    return std.json.Stringify.valueAlloc(a, value, .{ .whitespace = .indent_2 });
 }

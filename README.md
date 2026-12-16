@@ -56,6 +56,17 @@ The original OpenCode database is attached read-only where applicable;
 all writes go to the Zig overlay database. Thinking-effort variants are
 generated per model (see variants.zig) and shown by the frontend.
 
+## Updates
+
+Rune updates replace the whole AppImage (frontend + bundled TS CLI).
+Launching through run-rune.sh passes an explicit --server, which bypasses
+the adoption version gate, so frontend updates do not disturb this
+backend. After any Rune update, run ./check-rune-version.sh: on drift,
+bump the pin in src/net/service.zig, rebuild, and re-run the suite (new
+frontend builds may also need backend route deltas). To freeze the
+frontend instead, turn off update checks in Rune settings
+(app.checkForUpdates) and update manually on your own schedule.
+
 ## Tests
 
     sh test/run.sh            # full fixture suite (local providers only)

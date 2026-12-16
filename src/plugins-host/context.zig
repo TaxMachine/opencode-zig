@@ -15,11 +15,12 @@ pub fn index(db: Db, sid: Text, source: Text, text: Text) !void {
 }
 
 pub fn condense(db: Db, registry: *Registry, a: Allocator, sid: Text, source: Text, body: Text) !Text {
-    if (body.len <= 16384) return body;
-    if (!registry.context.active()) return "Result exceeds context limit.";
+    const needs = if (registry.get("context-mode").active()) registry.get("context-mode").run(.{ 4, @intCast(body.len), 0, 0 }) catch @intFromBool(body.len > 16384) else @intFromBool(body.len > 16384);
+    if (needs == 0) return body;
+    if (!registry.get("context-mode").active()) return "Result exceeds context limit.";
     try index(db, sid, source, body);
     const preview = try a.dupe(u8, body[0..16384]);
-    const n = try registry.context.transform(3, preview, 4096);
+    const n = try registry.get("context-mode").transform(3, preview, 4096);
     const result = try std.json.Stringify.valueAlloc(a, .{ .source = source, .bytes = body.len, .preview = preview[0..n], .retrieval = "Use ctx_search to retrieve indexed excerpts." }, .{});
     return result;
 }

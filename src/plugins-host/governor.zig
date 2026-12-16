@@ -54,17 +54,17 @@ pub fn init(a: Allocator, io: std.Io, db: Database, registry: *Registry) !void {
 }
 pub fn title(input: []u8) usize {
     if (!options.title.enabled) return 0;
-    return plugins.governor.transform(0, input, options.title.maxChars) catch 0;
+    return plugins.get("decisions-governor").transform(0, input, options.title.maxChars) catch 0;
 }
 pub fn historyCap() u32 {
     if (!options.compaction.enabled) return 262144;
-    return plugins.governor.run(.{ 3, 262144, options.compaction.keepRecent, options.compaction.minTokens }) catch 262144;
+    return plugins.get("decisions-governor").run(.{ 3, 262144, options.compaction.keepRecent, options.compaction.minTokens }) catch 262144;
 }
 pub fn model(selected: Catalog.Ref, prompt: Text) Catalog.Ref {
     if (!options.router.enabled) return selected;
     for (options.router.rules) |rule| {
         if (!std.mem.eql(u8, selected.providerID, rule.base.providerID) or !std.mem.eql(u8, selected.id, rule.base.id)) continue;
-        const score = plugins.governor.run(.{ 2, @intCast(prompt.len), rule.heavyAbove, @intCast(std.mem.count(u8, prompt, "\n")) }) catch return selected;
+        const score = plugins.get("decisions-governor").run(.{ 2, @intCast(prompt.len), rule.heavyAbove, @intCast(std.mem.count(u8, prompt, "\n")) }) catch return selected;
         const candidate = if (score == 1) rule.heavy else rule.light;
         if (std.mem.eql(u8, candidate.providerID, selected.providerID)) return candidate;
     }
@@ -302,7 +302,7 @@ fn textPrompt(a: Allocator, state: Text, questions: Value) !Text {
     if (state.len <= 262144) {
         const encoded = std.json.Stringify.valueAlloc(a, questions, .{}) catch return textPromptNative(a, state, questions);
         if (encoded.len <= 262144) {
-            if (plugins.governor.callText(a, 10, state, encoded)) |prompt| {
+            if (plugins.get("decisions-governor").callText(a, 10, state, encoded)) |prompt| {
                 if (prompt.len > 0) {
                     return prompt;
                 }
@@ -315,7 +315,7 @@ fn answersFrom(a: Allocator, questions: Value, raw: Value) !Text {
     const q = std.json.Stringify.valueAlloc(a, questions, .{}) catch return answersFromNative(a, questions, raw);
     const r = std.json.Stringify.valueAlloc(a, raw, .{}) catch return answersFromNative(a, questions, raw);
     if (q.len <= 262144 and r.len <= 262144) {
-        if (plugins.governor.callText(a, 11, q, r)) |out| {
+        if (plugins.get("decisions-governor").callText(a, 11, q, r)) |out| {
             if (out.len > 0) {
                 return out;
             }
@@ -325,7 +325,7 @@ fn answersFrom(a: Allocator, questions: Value, raw: Value) !Text {
 }
 fn looseObject(a: Allocator, text: Text) ?Value {
     if (text.len <= 262144) {
-        if (plugins.governor.callText(a, 20, text, "")) |out| {
+        if (plugins.get("decisions-governor").callText(a, 20, text, "")) |out| {
             if (out.len > 0) {
                 const value = std.json.parseFromSliceLeaky(Value, a, out, .{}) catch return looseObjectNative(a, text);
                 if (value == .object) return value;
@@ -436,7 +436,7 @@ fn routeFor(a: Allocator, models: Catalog, pick: Catalog.Ref, kind: Text) !?Rout
 /// cache. An empty chain means no configured decision model is usable.
 pub fn oracle(a: Allocator, db: Database, sid: Text, models: Catalog) !?Oracle {
     const pick = options.decisionModel orelse return null;
-    if (!plugins.governor.active()) return null;
+    if (!plugins.get("decisions-governor").active()) return null;
     const consumed = try db.query(a, "SELECT coalesce((SELECT calls FROM judgments WHERE session=?),0)", &.{sid});
     const used = try std.fmt.parseInt(u32, consumed, 10);
     if (used >= options.oracle.maxCallsPerSession) return null;
@@ -468,7 +468,7 @@ pub fn elide(a: Allocator, oracleClient: *Oracle, intent: Text, body: Text) !boo
     const reply = try std.json.parseFromSliceLeaky(struct { answers: struct { needed: struct { noul: f64 } } }, a, result, .{ .ignore_unknown_fields = true });
     const probability = reply.answers.needed.noul;
     if (probability < 0 or probability > 1 or !std.math.isFinite(probability)) return false;
-    return try plugins.governor.run(.{ 4, @intFromFloat(probability * 1000), @intFromFloat(std.math.clamp(options.governor.dropBelow, 0, 1) * 1000), 0 }) == 1;
+    return try plugins.get("decisions-governor").run(.{ 4, @intFromFloat(probability * 1000), @intFromFloat(std.math.clamp(options.governor.dropBelow, 0, 1) * 1000), 0 }) == 1;
 }
 
 // Only unambiguous, read-only commands can be considered. Explicit rules and
@@ -507,7 +507,7 @@ const Ask = union(enum) {
 
 /// The decisions_ask arguments, validated in the plugin's order and with its
 /// messages. Questions come out in the decision API's wire shape.
-fn parseAsk(a: Allocator, input: Value) !Ask {
+fn parseAskNative(a: Allocator, input: Value) !Ask {
     if (input != .object) return .{ .invalid = "Expected an object with evidence and questions." };
     const evidence = field(input, "evidence");
     if (evidence != .string or std.mem.trim(u8, evidence.string, " \t\n\r").len == 0) return .{ .invalid = "`evidence` must be a non-empty string." };
@@ -563,7 +563,7 @@ fn byRank(_: void, x: Weighted, y: Weighted) bool {
 
 // The answer shape the plugin's tool returns, as @opencode/ai forms it from the
 // decision API's reply: one entry per question, in question order.
-fn publicAnswers(a: Allocator, questions: Value, wire: Value) !Text {
+fn publicAnswersNative(a: Allocator, questions: Value, wire: Value) !Text {
     const answers = field(wire, "answers");
     var list: std.json.Array = .init(a);
     var it = questions.object.iterator();
@@ -629,14 +629,34 @@ fn publicAnswers(a: Allocator, questions: Value, wire: Value) !Text {
 /// answer shape. Every oracle failure is the same sentence for the model.
 pub fn askTool(a: Allocator, client: ?*Oracle, input: Text) !Text {
     const args = std.json.parseFromSliceLeaky(Value, a, input, .{}) catch return "Expected an object with evidence and questions.";
-    const parsed = try parseAsk(a, args);
+    const guest_parsed = blk: {
+        if (input.len > 262144) break :blk null;
+        const out = plugins.get("decisions-governor").callText(a, 30, input, "") catch break :blk null;
+        if (out.len == 0) break :blk null;
+        const decoded = std.json.parseFromSliceLeaky(Value, a, out, .{}) catch break :blk null;
+        if (field(decoded, "invalid") == .string) return field(decoded, "invalid").string;
+        const okv = field(decoded, "ok");
+        if (okv == .object and field(okv, "evidence") == .string and field(okv, "questions") == .object) {
+            break :blk .{ .evidence = field(okv, "evidence").string, .questions = field(okv, "questions") };
+        }
+        break :blk null;
+    };
+    const parsed = if (guest_parsed) |g| Ask{ .ok = .{ .evidence = g.evidence, .questions = g.questions } } else try parseAskNative(a, args);
     switch (parsed) {
         .invalid => |message| return message,
         .ok => |ask| {
             const oracleClient = client orelse return unavailable;
             const result = oracleClient.ask(a, ask.evidence, ask.questions) catch return unavailable;
+            if (result.len <= 262144) {
+                const q = std.json.Stringify.valueAlloc(a, ask.questions, .{}) catch return unavailable;
+                if (q.len <= 262144) {
+                    if (plugins.get("decisions-governor").callText(a, 31, q, result)) |out| {
+                        if (out.len > 0) return out;
+                    } else |_| {}
+                }
+            }
             const wire = std.json.parseFromSliceLeaky(Value, a, result, .{}) catch return unavailable;
-            return publicAnswers(a, ask.questions, wire);
+            return publicAnswersNative(a, ask.questions, wire);
         },
     }
 }

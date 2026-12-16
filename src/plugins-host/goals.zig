@@ -48,7 +48,7 @@ pub fn init(db: Db) !void {
     try db.exec("CREATE TABLE IF NOT EXISTS goal_history(session TEXT REFERENCES sessions ON DELETE CASCADE, goal TEXT, event TEXT, detail TEXT, created INTEGER DEFAULT(unixepoch()*1000))", &.{});
     try db.exec("CREATE INDEX IF NOT EXISTS goal_session ON goal_history(session)", &.{});
 }
-fn validate(a: Allocator, plan: Value, old: ?Value) !void {
+fn validateNative(a: Allocator, plan: Value, old: ?Value) !void {
     if (plan != .object) return error.Invalid;
     const criteria = plan.object.get("completionCriteria") orelse return error.Invalid;
     if (criteria != .array or criteria.array.items.len == 0) return error.Invalid;
@@ -73,8 +73,21 @@ fn validate(a: Allocator, plan: Value, old: ?Value) !void {
         }
     }
 }
+fn validate(registry: *Registry, a: Allocator, plan: Value, old: ?Value) !void {
+    const plan_text = encode(a, plan) catch return validateNative(a, plan, old);
+    const old_text = if (old) |prior| encode(a, prior) catch return validateNative(a, plan, old) else "";
+    if (plan_text.len <= 262144 and old_text.len <= 262144) {
+        if (registry.get("goal").callText(a, 10, plan_text, old_text)) |out| {
+            if (eq(u8, out, "ok")) return;
+            if (eq(u8, out, "Conflict")) return error.Conflict;
+            if (eq(u8, out, "Invalid")) return error.Invalid;
+        } else |_| {}
+    }
+    return validateNative(a, plan, old);
+}
+
 pub fn handle(db: Db, registry: *Registry, a: Allocator, sid: Text, body: ?Text) !Text {
-    if (!registry.goal.active()) return error.NotFound;
+    if (!registry.get("goal").active()) return error.NotFound;
     const saved = try db.query(a, "SELECT coalesce(goal,'{}') FROM sessions WHERE id=?", &.{sid});
     const input = std.json.parseFromSliceLeaky(Input, a, body orelse return saved, .{ .ignore_unknown_fields = true }) catch return error.Invalid;
     if (eq(u8, input.action, "history")) return db.query(a, "SELECT json_group_array(json_object('id',goal,'action',event,'detail',json(detail),'created',created)) FROM (SELECT * FROM goal_history WHERE session=? ORDER BY rowid DESC LIMIT 100)", &.{sid});
@@ -93,7 +106,7 @@ pub fn handle(db: Db, registry: *Registry, a: Allocator, sid: Text, body: ?Text)
         current.stalled = if (input.progress) 0 else current.stalled +| 1;
     }
     if (index == 2) current.stalled = 0;
-    const next = try registry.goal.run(.{ @intCast(index), current.state, current.used, current.budget });
+    const next = try registry.get("goal").run(.{ @intCast(index), current.state, current.used, current.budget });
     if (next > 6) return error.Conflict;
     switch (index) {
         0, 8 => {
@@ -122,7 +135,7 @@ pub fn handle(db: Db, registry: *Registry, a: Allocator, sid: Text, body: ?Text)
             if (input.expected_revision != current.revision) return error.Conflict;
             if (input.plan != null and input.plan_ops != null) return error.Invalid;
             const plan = input.plan orelse try applyOperations(a, current.plan orelse return error.Conflict, input.plan_ops orelse return error.Invalid, input.revisit_evidence);
-            try validate(a, plan, current.plan);
+            try validate(registry, a, plan, current.plan);
             current.plan = plan;
             current.revision += 1;
         },
