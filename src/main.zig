@@ -1541,7 +1541,7 @@ fn historyPayload(a: Allocator, sid: Text, model_id: Text, budget: u32, catalog:
             \\ coalesce(value->>'$.state.content',value->>'$.state.error','Interrupted'))) FROM json_each(parts) WHERE value->>'type'='tool'),null
             \\ FROM source
             \\), sized AS (
-            \\ SELECT *,sum(length(cast(body AS blob))+coalesce(length(cast(replies AS blob)),0)) OVER(ORDER BY seq DESC) AS used,
+            \\ SELECT *,sum(length(cast(coalesce(request,(SELECT json_object('role',role,'content',json(content)) FROM message_inputs WHERE id=mid AND content IS NOT NULL),json_object('role',role,'content',body)) AS blob))+coalesce(length(cast(replies AS blob)),0)) OVER(ORDER BY seq DESC) AS used,
             \\ sum(coalesce((SELECT length(cast(content AS blob)) FROM message_inputs WHERE id=mid),0)) OVER(ORDER BY seq DESC) AS media_used
             \\ FROM recent
             \\)
@@ -1552,15 +1552,28 @@ fn historyPayload(a: Allocator, sid: Text, model_id: Text, budget: u32, catalog:
         boundary = try std.fmt.parseInt(i64, stored, 10);
         var newest: i64 = std.math.minInt(i64);
         var window_used: i64 = 0;
+        var total_used: i64 = 0;
         for (rows) |row| {
             newest = @max(newest, row.seq);
+            total_used = @max(total_used, row.used);
             if (row.seq >= boundary) window_used = @max(window_used, row.used);
         }
         if (rows.len > 0 and boundary > newest) boundary = -9223372036854775807;
+        // A persisted boundary from a previous seq space (revert reused
+        // rowids) can sit far below the window it was computed for and
+        // silently amputate history once rowids reach it again. Reset
+        // and let the advance recompute it in the current space.
+        if (boundary != -9223372036854775807 and window_used < @divTrunc(eff, 4)) {
+            boundary = -9223372036854775807;
+            window_used = total_used;
+        }
         if (window_used > eff) {
             const target = @divTrunc(eff, 2);
             var next: ?i64 = null;
             for (rows) |row| if (row.used <= target) {
+                next = @min(next orelse row.seq, row.seq);
+            };
+            if (next == null) for (rows) |row| if (row.used <= eff) {
                 next = @min(next orelse row.seq, row.seq);
             };
             const advanced = next orelse newest;
@@ -1591,7 +1604,7 @@ fn historyPayload(a: Allocator, sid: Text, model_id: Text, budget: u32, catalog:
         \\ coalesce(value->>'$.state.content',value->>'$.state.error','Interrupted'))) FROM json_each(parts) WHERE value->>'type'='tool'),null
         \\ FROM source
         \\), sized AS (
-        \\ SELECT *,sum(length(cast(body AS blob))+coalesce(length(cast(replies AS blob)),0)) OVER(ORDER BY seq DESC) AS used,
+        \\ SELECT *,sum(length(cast(coalesce(request,(SELECT json_object('role',role,'content',json(content)) FROM message_inputs WHERE id=mid AND content IS NOT NULL),json_object('role',role,'content',body)) AS blob))+coalesce(length(cast(replies AS blob)),0)) OVER(ORDER BY seq DESC) AS used,
         \\ sum(coalesce((SELECT length(cast(content AS blob)) FROM message_inputs WHERE id=mid),0)) OVER(ORDER BY seq DESC) AS media_used
         \\ FROM recent
         \\), entries AS (
