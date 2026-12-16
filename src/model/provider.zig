@@ -159,6 +159,18 @@ pub const Job = struct {
         const kind = classify(status, code);
         self.failure = .{ .category = kind, .statusCode = status, .code = if (code.len > 0) code else kind, .message = str(err, "message") orelse kind, .retryAfterMs = @max(0, retry) *| 1000, .isRetryable = std.mem.eql(u8, kind, "RateLimit") or std.mem.eql(u8, kind, "Provider") };
     }
+    fn withCacheKey(a: std.mem.Allocator, payload: [:0]const u8, protocol: @import("catalog.zig").Protocol, key: Text) ![:0]const u8 {
+        if (protocol != .responses) return payload;
+        var parsed = std.json.parseFromSliceLeaky(std.json.Value, a, payload, .{}) catch return payload;
+        if (parsed != .object or parsed.object.contains("prompt_cache_key")) return payload;
+        const strip = key.len == 68 and std.mem.startsWith(u8, key, "ses_") and blk: {
+            for (key[4..]) |ch| if (!std.ascii.isDigit(ch) and !(ch >= 'a' and ch <= 'f')) break :blk false;
+            break :blk true;
+        };
+        try parsed.object.put(a, "prompt_cache_key", .{ .string = if (strip) key[4..] else key });
+        return a.dupeZ(u8, try std.json.Stringify.valueAlloc(a, parsed, .{}));
+    }
+
     fn freePublic(self: *Job) bool {
         const auth = self.route.authorization orelse return false;
         return std.mem.eql(u8, auth, "Authorization: Bearer public");
@@ -213,13 +225,14 @@ pub const Job = struct {
             }
         };
         if (self.route.protocol == .messages) try lines.append(a, "anthropic-version: 2023-06-01");
-        const payload = if (self.overlay == .object) try variant_mod.apply(a, switch (self.route.protocol) {
+        var payload = if (self.overlay == .object) try variant_mod.apply(a, switch (self.route.protocol) {
             .chat => .chat,
             .responses => .responses,
             .messages => .messages,
             .gemini => .gemini,
             .interactions => .interactions,
         }, self.body, self.overlay) else self.body;
+        payload = try withCacheKey(a, payload, self.route.protocol, if (self.affinity.len > 0) self.affinity else self.session);
         var header_obj: std.json.ObjectMap = .empty;
         for (lines.items) |line| {
             const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
@@ -399,13 +412,14 @@ pub const Job = struct {
         try option(handle, 10002, endpoint);
         try option(handle, 10023, headers);
         try option(handle, 10018, @import("catalog.zig").user_agent);
-        const payload = if (self.overlay == .object) try variant_mod.apply(a, switch (self.route.protocol) {
+        var payload = if (self.overlay == .object) try variant_mod.apply(a, switch (self.route.protocol) {
             .chat => .chat,
             .responses => .responses,
             .messages => .messages,
             .gemini => .gemini,
             .interactions => .interactions,
         }, self.body, self.overlay) else self.body;
+        payload = try withCacheKey(a, payload, self.route.protocol, if (self.affinity.len > 0) self.affinity else self.session);
         try option(handle, 10015, payload.ptr);
         try option(handle, 20011, &Sink.write);
         try option(handle, 10001, &sink);
