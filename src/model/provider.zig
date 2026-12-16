@@ -120,6 +120,9 @@ pub const Job = struct {
     buffer: []u8,
     published: std.atomic.Value(usize) = .init(0),
     sent: usize = 0,
+    reasoning_bytes: std.ArrayList(u8) = .empty,
+    reasoning_sent: usize = 0,
+    reasoning: Text = "",
 
     fn progress(self: *Job, _: i64, _: i64, _: i64, _: i64) callconv(.c) c_int {
         return @intFromBool(self.interrupted.load(.acquire));
@@ -159,10 +162,22 @@ pub const Job = struct {
         const kind = classify(status, code);
         self.failure = .{ .category = kind, .statusCode = status, .code = if (code.len > 0) code else kind, .message = str(err, "message") orelse kind, .retryAfterMs = @max(0, retry) *| 1000, .isRetryable = std.mem.eql(u8, kind, "RateLimit") or std.mem.eql(u8, kind, "Provider") };
     }
-    fn withCacheKey(a: std.mem.Allocator, payload: [:0]const u8, protocol: @import("catalog.zig").Protocol, key: Text) ![:0]const u8 {
+    fn withCacheKey(a: std.mem.Allocator, payload: [:0]const u8, protocol: @import("catalog.zig").Protocol, key: Text, endpoint: [:0]const u8) ![:0]const u8 {
         if (protocol != .responses) return payload;
         var parsed = std.json.parseFromSliceLeaky(std.json.Value, a, payload, .{}) catch return payload;
-        if (parsed != .object or parsed.object.contains("prompt_cache_key")) return payload;
+        if (parsed != .object) return payload;
+        var changed = false;
+        if (!parsed.object.contains("include") and std.mem.indexOf(u8, endpoint, "opencode.ai") != null) {
+            var include: std.json.Array = .init(a);
+            try include.append(.{ .string = "reasoning.encrypted_content" });
+            try parsed.object.put(a, "include", .{ .array = include });
+            changed = true;
+        }
+        if (parsed.object.contains("prompt_cache_key")) {
+            if (!changed) return payload;
+            return a.dupeZ(u8, try std.json.Stringify.valueAlloc(a, parsed, .{}));
+        }
+        changed = true;
         const strip = key.len == 68 and std.mem.startsWith(u8, key, "ses_") and blk: {
             for (key[4..]) |ch| if (!std.ascii.isDigit(ch) and !(ch >= 'a' and ch <= 'f')) break :blk false;
             break :blk true;
@@ -232,7 +247,7 @@ pub const Job = struct {
             .gemini => .gemini,
             .interactions => .interactions,
         }, self.body, self.overlay) else self.body;
-        payload = try withCacheKey(a, payload, self.route.protocol, if (self.affinity.len > 0) self.affinity else self.session);
+        payload = try withCacheKey(a, payload, self.route.protocol, if (self.affinity.len > 0) self.affinity else self.session, self.route.endpoint);
         var header_obj: std.json.ObjectMap = .empty;
         for (lines.items) |line| {
             const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
@@ -245,6 +260,7 @@ pub const Job = struct {
         const descriptor = try std.json.Stringify.valueAlloc(a, std.json.Value{ .object = desc_obj }, .{});
         var sink = Sink{ .allocator = a, .job = self };
         const status = try self.performBun(a, bun_z, descriptor, &sink);
+        self.reasoning = self.reasoning_bytes.items;
         if (status >= 400) {
             self.recordFailure(sink.bytes.items, status, 0);
             return error.Provider;
@@ -419,7 +435,7 @@ pub const Job = struct {
             .gemini => .gemini,
             .interactions => .interactions,
         }, self.body, self.overlay) else self.body;
-        payload = try withCacheKey(a, payload, self.route.protocol, if (self.affinity.len > 0) self.affinity else self.session);
+        payload = try withCacheKey(a, payload, self.route.protocol, if (self.affinity.len > 0) self.affinity else self.session, self.route.endpoint);
         try option(handle, 10015, payload.ptr);
         try option(handle, 20011, &Sink.write);
         try option(handle, 10001, &sink);
@@ -439,6 +455,7 @@ pub const Job = struct {
             return error.Provider;
         }
         if (result != 0) return error.Provider;
+        self.reasoning = self.reasoning_bytes.items;
         if (sink.offset < sink.bytes.items.len) try sink.consume(sink.bytes.items[sink.offset..]);
         if (sink.streaming) {
             if (!sink.ended) return error.Truncated;

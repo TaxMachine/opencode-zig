@@ -52,7 +52,7 @@ pub fn fork(db: Db, a: Allocator, parent: Text, before: ?Text) !Text {
     try db.exec("INSERT INTO imported_messages SELECT new,projection FROM imported_messages JOIN copies ON old=id", &.{});
     try db.exec("INSERT INTO message_inputs SELECT new,extra,content FROM message_inputs JOIN copies ON old=id", &.{});
     try db.exec("INSERT INTO message_delivery SELECT new,mode,created FROM message_delivery JOIN copies ON old=id", &.{});
-    try db.exec("INSERT INTO spans SELECT new,request,replies FROM spans JOIN copies ON old=message", &.{});
+    try db.exec("INSERT INTO spans SELECT new,request,replies,reasoning FROM spans JOIN copies ON old=message", &.{});
     try db.exec("DELETE FROM copies", &.{});
     try db.exec("COMMIT", &.{});
     return id;

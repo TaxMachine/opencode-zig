@@ -145,6 +145,7 @@ pub fn main(init: std.process.Init) !void {
     try db.exec("DELETE FROM claims WHERE session IN (SELECT session FROM attempts WHERE n>=3)", &.{});
     try db.exec("CREATE TABLE IF NOT EXISTS savings(session TEXT PRIMARY KEY REFERENCES sessions ON DELETE CASCADE,titles INTEGER DEFAULT 0,dropped INTEGER DEFAULT 0)", &.{});
     try db.exec("CREATE TABLE IF NOT EXISTS spans(message TEXT PRIMARY KEY REFERENCES messages ON DELETE CASCADE,request TEXT NOT NULL,replies TEXT NOT NULL)", &.{});
+    if (std.mem.eql(u8, try db.query(a, "SELECT count(*) FROM pragma_table_info('spans') WHERE name='reasoning'", &.{}), "0")) try db.exec("ALTER TABLE spans ADD COLUMN reasoning TEXT", &.{});
     try db.exec("CREATE TABLE IF NOT EXISTS deliveries(id TEXT PRIMARY KEY REFERENCES inbox ON DELETE CASCADE, mode TEXT NOT NULL, created INTEGER DEFAULT (unixepoch()*1000))", &.{});
     try db.exec("INSERT OR IGNORE INTO deliveries(id,mode) SELECT id,'steer' FROM inbox", &.{});
     try db.exec("CREATE TABLE IF NOT EXISTS selections(session TEXT PRIMARY KEY REFERENCES sessions ON DELETE CASCADE,ref TEXT NOT NULL)", &.{});
@@ -595,8 +596,9 @@ fn route(a: Allocator, req: http.Request) !Text {
             \\ SELECT * FROM ids ORDER BY CASE WHEN ?2='asc' THEN layer ELSE -layer END,
             \\ CASE WHEN ?2='asc' THEN seq ELSE -seq END LIMIT ?3 OFFSET ?4
             \\), page AS (SELECT m.rowid AS seq,m.* FROM chosen c JOIN messages m ON c.id=m.id WHERE layer=1),
-            \\parts AS (SELECT seq,0 AS pos,json_object('type','text','text',body) AS part FROM page WHERE body!=''
-            \\ UNION ALL SELECT seq,call.key+1,json_object('type','tool','id',call.value->>'id','name',call.value->>'$.function.name','executed',json('true'),
+            \\parts AS (SELECT seq,0 AS pos,json_object('type','reasoning','text',spans.reasoning,'time',json_object('created',created,'completed',created)) AS part FROM page JOIN spans ON spans.message=page.id WHERE coalesce(spans.reasoning,'')!=''
+            \\ UNION ALL SELECT seq,CASE WHEN coalesce(spans.reasoning,'')!='' THEN 1 ELSE 0 END AS pos,json_object('type',CASE WHEN spans.message IS NOT NULL THEN 'reasoning' ELSE 'text' END,'text',body,'time',json_object('created',created,'completed',created)) AS part FROM page LEFT JOIN spans ON spans.message=page.id WHERE body!=''
+            \\ UNION ALL SELECT seq,call.key+1+CASE WHEN coalesce(spans.reasoning,'')!='' THEN 1 ELSE 0 END,json_object('type','tool','id',call.value->>'id','name',call.value->>'$.function.name','executed',json('true'),
             \\ 'state',json_object('status',CASE WHEN reply.value->>'content' LIKE '{"error":%' THEN 'error' ELSE 'completed' END,
             \\ 'input',json(CASE WHEN json_valid(call.value->>'$.function.arguments') THEN call.value->>'$.function.arguments' ELSE '{}' END),
             \\ 'content',json_array(json_object('type','text','text',reply.value->>'content')),'time',json_object('created',created,'ran',created,'completed',created)))
@@ -836,6 +838,12 @@ fn step() void {
                 defer frame.deinit();
                 emit(frame.allocator(), if (job.compaction != null) "session.compaction.delta" else "session.text.delta", job.session, job.id, job.buffer[job.sent..available]);
                 job.sent = available;
+            }
+            if (job.reasoning_sent < job.reasoning_bytes.items.len) {
+                var rframe = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+                defer rframe.deinit();
+                emit(rframe.allocator(), "session.reasoning.delta", job.session, job.id, job.reasoning_bytes.items[job.reasoning_sent..]);
+                job.reasoning_sent = job.reasoning_bytes.items.len;
             }
             if (!done) continue;
             const ready = if (job.compaction != null or job.last_step) true else job.workspace.prepare(runtimeIo, db, job) catch |err| {
@@ -1274,7 +1282,7 @@ fn recordCalls(a: Allocator, job: *Job, answer: Text) ![]const agent.Result {
     }
     const group = agent.Group{ .content = answer, .tool_calls = wires };
     const next = try identifier(a, "msg_", null);
-    try db.exec("INSERT INTO spans(message,request,replies) VALUES(?,?,?)", &.{ job.id, try json(a, group), try json(a, results) });
+    try db.exec("INSERT INTO spans(message,request,replies,reasoning) VALUES(?,?,?,nullif(?,''))", &.{ job.id, try json(a, group), try json(a, results), job.reasoning });
     try db.exec("UPDATE claims SET id=? WHERE session=?", &.{ next, job.session });
     try db.exec("DELETE FROM attempts WHERE session=?", &.{job.session});
     return results;
