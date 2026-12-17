@@ -51,7 +51,7 @@ const Buffer = struct {
 // The gateway only serves free models to genuine OpenCode clients, so
 // inference (and this catalog fetch) carries the client identity the
 // bundled frontend's CLI would send. Keep in step with the service pin.
-pub const user_agent: [*:0]const u8 = "opencode/dev/0.0.0-dev-1441/desktop";
+pub const user_agent: [*:0]const u8 = "opencode/dev/0.0.0-dev-1466/desktop";
 fn fetch(a: Allocator) !Text {
     const handle = curl_easy_init() orelse return error.OutOfMemory;
     defer curl_easy_cleanup(handle);

@@ -13,7 +13,7 @@ const discovery = @import("../store/discovery.zig");
 /// The CLI version bundled with the Rune build this server was verified
 /// against. A client adopts a service only on an exact match, so after a Rune
 /// update it starts its own CLI rather than adopting an unverified service.
-pub const version = "0.0.0-dev-1441";
+pub const version = "0.0.0-dev-1466";
 /// The CLI's default port for this channel.
 const default_port = 0xc0de;
 const check_ms: i64 = 5000;
