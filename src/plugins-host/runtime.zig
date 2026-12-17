@@ -14,16 +14,32 @@ pub const Module = struct {
     module: *c.wasmtime_module_t,
 
     pub fn load(io: std.Io, a: std.mem.Allocator, dir: []const u8, name: []const u8) !Module {
-        const path = try std.fmt.allocPrint(a, "{s}/{s}.wasm", .{ dir, name });
-        const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, std.heap.page_allocator, .limited(1024 * 1024));
-        defer std.heap.page_allocator.free(bytes);
         const engine = shared_engine orelse blk: {
             const config = c.wasm_config_new() orelse return error.NoConfig;
             c.wasmtime_config_consume_fuel_set(config, true);
+            // Cranelift's per-thread compilation arenas are retained for the
+            // life of the process. Parallel compilation of these small guests
+            // costs tens of MB of RSS and saves only ~200 ms at startup.
+            c.wasmtime_config_parallel_compilation_set(config, false);
             const created = c.wasm_engine_new_with_config(config) orelse return error.NoEngine;
             shared_engine = created;
             break :blk created;
         };
+        const compiled_path = try std.fmt.allocPrint(a, "{s}/{s}.cwasm", .{ dir, name });
+        if (std.Io.Dir.cwd().readFileAlloc(io, compiled_path, std.heap.page_allocator, .limited(8 * 1024 * 1024))) |compiled| {
+            defer std.heap.page_allocator.free(compiled);
+            var module: ?*c.wasmtime_module_t = null;
+            if (c.wasmtime_module_deserialize(engine, compiled.ptr, compiled.len, &module)) |err| {
+                c.wasmtime_error_delete(err);
+                std.log.warn("{s}: serialized plugin rejected, recompiling", .{name});
+            } else if (module) |serialized| {
+                return .{ .engine = engine, .module = serialized };
+            }
+        } else |_| {}
+
+        const path = try std.fmt.allocPrint(a, "{s}/{s}.wasm", .{ dir, name });
+        const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, std.heap.page_allocator, .limited(1024 * 1024));
+        defer std.heap.page_allocator.free(bytes);
         var module: ?*c.wasmtime_module_t = null;
         try check(c.wasmtime_module_new(engine, bytes.ptr, bytes.len, &module));
         return .{ .engine = engine, .module = module.? };
