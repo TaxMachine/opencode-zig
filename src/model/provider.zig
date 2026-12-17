@@ -380,7 +380,7 @@ pub const Job = struct {
         // recognised by the Bun fetch stack's TLS/HTTP fingerprint, which
         // libcurl's differs from. Route public-key requests through Bun
         // when available (see completeBun); curl remains the fallback.
-        if (self.freePublic()) {
+        if (self.freePublic() or std.mem.indexOf(u8, self.route.endpoint, "opencode.ai") != null) {
             if (self.completeBun(a)) |text| return text else |err| switch (err) {
                 error.BunUnavailable => {},
                 else => return err,
