@@ -825,7 +825,9 @@ fn step() void {
     if (now - last_slow >= 1000) {
         last_slow = now;
         mcp.sweep();
-        if (now - last_trim >= 30000) {
+        // Keep the trim frequent: a full-history scan frees several MB that
+        // glibc otherwise retains until the next trim.
+        if (now - last_trim >= 5000) {
             last_trim = now;
             _ = malloc_trim(0);
         }
@@ -859,6 +861,7 @@ fn step() void {
                 job.arena.deinit();
                 std.heap.page_allocator.destroy(job);
                 slot.* = null;
+                _ = malloc_trim(0);
                 wake = true;
                 continue;
             };
@@ -870,6 +873,9 @@ fn step() void {
             job.arena.deinit();
             std.heap.page_allocator.destroy(job);
             slot.* = null;
+            // Hand the scan's freed heap back to the OS right away instead
+            // of waiting for the periodic trim.
+            _ = malloc_trim(0);
             wake = true;
         }
     }
@@ -1508,6 +1514,50 @@ fn deliverMoves(a: Allocator, sid: Text, continuing: bool) !bool {
     }
 }
 
+const HistoryRow = struct { seq: i64, used: i64 };
+const HistoryStats = struct { newest: i64, window: i64, total: i64 };
+
+fn historyStats(rows: []const HistoryRow, boundary: i64) HistoryStats {
+    var stats: HistoryStats = .{ .newest = std.math.minInt(i64), .window = 0, .total = 0 };
+    for (rows) |row| {
+        stats.newest = @max(stats.newest, row.seq);
+        stats.total = @max(stats.total, row.used);
+        if (row.seq >= boundary) stats.window = @max(stats.window, row.used);
+    }
+    return stats;
+}
+
+fn historySizing(a: Allocator, sid: Text, msg_floor: i64) ![]HistoryRow {
+    const sized_rows = try db.query(a,
+        \\WITH old AS MATERIALIZED (
+        \\ SELECT seq,role,id,data FROM prior WHERE session=?1 AND NOT EXISTS(SELECT 1 FROM messages WHERE session=?1 AND role='compaction') AND role IN ('assistant','user') ORDER BY seq DESC LIMIT 100
+        \\), source AS (
+        \\ SELECT seq,role,data,CASE WHEN EXISTS(SELECT 1 FROM prior_parts WHERE message_id=old.id)
+        \\ THEN (SELECT json_group_array(json(data)) FROM (SELECT data FROM prior_parts WHERE message_id=old.id ORDER BY ordinal))
+        \\ ELSE data->'content' END AS parts FROM old
+        \\), recent AS (
+        \\ SELECT m.rowid AS seq,CASE WHEN m.role='assistant' THEN 'assistant' ELSE 'user' END AS role,m.body,s.request,s.replies,m.id AS mid
+        \\ FROM messages m LEFT JOIN spans s ON m.id=s.message WHERE m.session=?1 AND m.rowid>=?2 AND m.rowid>=coalesce((SELECT max(rowid) FROM messages WHERE session=?1 AND role='compaction'),0)
+        \\ UNION ALL
+        \\ SELECT seq-max(seq) OVER()-1,role,coalesce(data->>'text',
+        \\ (SELECT group_concat(value->>'text',char(10)) FROM json_each(parts) WHERE value->>'type'='text'),''),
+        \\ CASE WHEN EXISTS(SELECT 1 FROM json_each(parts) WHERE value->>'type'='tool') THEN
+        \\ json_object('role','assistant','content',coalesce((SELECT group_concat(value->>'text',char(10)) FROM json_each(parts) WHERE value->>'type'='text'),''),
+        \\ 'tool_calls',json((SELECT json_group_array(json_object('type','function','id',value->>'id','function',
+        \\ json_object('name',value->>'name','arguments',coalesce(value->>'$.state.input','{}')))) FROM json_each(parts) WHERE value->>'type'='tool'))) END,
+        \\ (SELECT json_group_array(json_object('role','tool','tool_call_id',value->>'id','content',
+        \\ coalesce(value->>'$.state.content',value->>'$.state.error','Interrupted'))) FROM json_each(parts) WHERE value->>'type'='tool'),null
+        \\ FROM source
+        \\), sized AS (
+        \\ SELECT *,sum(length(cast(coalesce(request,(SELECT json_object('role',role,'content',json(content)) FROM message_inputs WHERE id=mid AND content IS NOT NULL),json_object('role',role,'content',body)) AS blob))+coalesce(length(cast(replies AS blob)),0)) OVER(ORDER BY seq DESC) AS used,
+        \\ sum(coalesce((SELECT length(cast(content AS blob)) FROM message_inputs WHERE id=mid),0)) OVER(ORDER BY seq DESC) AS media_used
+        \\ FROM recent
+        \\)
+        \\SELECT json_group_array(json_object('seq',seq,'used',used)) FROM sized
+    , &.{ sid, try fmt(a, "{d}", .{msg_floor}) });
+    return parse([]HistoryRow, a, sized_rows);
+}
+
 fn historyPayload(a: Allocator, sid: Text, model_id: Text, budget: u32, catalog: Text, context: Text) !Text {
     const directory = try db.query(a, "SELECT directory FROM sessions WHERE id=?", &.{sid});
     const git_path = try std.fs.path.join(a, &.{ directory, ".git" });
@@ -1520,54 +1570,25 @@ fn historyPayload(a: Allocator, sid: Text, model_id: Text, budget: u32, catalog:
     var boundary: i64 = -9223372036854775807;
     {
         const eff: i64 = @min(3000000, @max(@as(i64, budget), 65536));
-        const sized_rows = try db.query(a,
-            \\WITH old AS MATERIALIZED (
-            \\ SELECT seq,role,id,data FROM prior WHERE session=?1 AND NOT EXISTS(SELECT 1 FROM messages WHERE session=?1 AND role='compaction') AND role IN ('assistant','user') ORDER BY seq DESC LIMIT 100
-            \\), source AS (
-            \\ SELECT seq,role,data,CASE WHEN EXISTS(SELECT 1 FROM prior_parts WHERE message_id=old.id)
-            \\ THEN (SELECT json_group_array(json(data)) FROM (SELECT data FROM prior_parts WHERE message_id=old.id ORDER BY ordinal))
-            \\ ELSE data->'content' END AS parts FROM old
-            \\), recent AS (
-            \\ SELECT m.rowid AS seq,CASE WHEN m.role='assistant' THEN 'assistant' ELSE 'user' END AS role,m.body,s.request,s.replies,m.id AS mid
-            \\ FROM messages m LEFT JOIN spans s ON m.id=s.message WHERE m.session=?1 AND m.rowid>=coalesce((SELECT max(rowid) FROM messages WHERE session=?1 AND role='compaction'),0)
-            \\ UNION ALL
-            \\ SELECT seq-max(seq) OVER()-1,role,coalesce(data->>'text',
-            \\ (SELECT group_concat(value->>'text',char(10)) FROM json_each(parts) WHERE value->>'type'='text'),''),
-            \\ CASE WHEN EXISTS(SELECT 1 FROM json_each(parts) WHERE value->>'type'='tool') THEN
-            \\ json_object('role','assistant','content',coalesce((SELECT group_concat(value->>'text',char(10)) FROM json_each(parts) WHERE value->>'type'='text'),''),
-            \\ 'tool_calls',json((SELECT json_group_array(json_object('type','function','id',value->>'id','function',
-            \\ json_object('name',value->>'name','arguments',coalesce(value->>'$.state.input','{}')))) FROM json_each(parts) WHERE value->>'type'='tool'))) END,
-            \\ (SELECT json_group_array(json_object('role','tool','tool_call_id',value->>'id','content',
-            \\ coalesce(value->>'$.state.content',value->>'$.state.error','Interrupted'))) FROM json_each(parts) WHERE value->>'type'='tool'),null
-            \\ FROM source
-            \\), sized AS (
-            \\ SELECT *,sum(length(cast(coalesce(request,(SELECT json_object('role',role,'content',json(content)) FROM message_inputs WHERE id=mid AND content IS NOT NULL),json_object('role',role,'content',body)) AS blob))+coalesce(length(cast(replies AS blob)),0)) OVER(ORDER BY seq DESC) AS used,
-            \\ sum(coalesce((SELECT length(cast(content AS blob)) FROM message_inputs WHERE id=mid),0)) OVER(ORDER BY seq DESC) AS media_used
-            \\ FROM recent
-            \\)
-            \\SELECT json_group_array(json_object('seq',seq,'used',used)) FROM sized
-        , &.{sid});
-        const rows = try parse([]struct { seq: i64, used: i64 }, a, sized_rows);
         const stored = db.query(a, "SELECT coalesce(window_seq,-9223372036854775807) FROM origins WHERE session=?", &.{sid}) catch |err| if (err == error.NotFound) "-9223372036854775807" else return err;
         boundary = try std.fmt.parseInt(i64, stored, 10);
-        var newest: i64 = std.math.minInt(i64);
-        var window_used: i64 = 0;
-        var total_used: i64 = 0;
-        for (rows) |row| {
-            newest = @max(newest, row.seq);
-            total_used = @max(total_used, row.used);
-            if (row.seq >= boundary) window_used = @max(window_used, row.used);
-        }
-        if (rows.len > 0 and boundary > newest) boundary = -9223372036854775807;
-        // A persisted boundary from a previous seq space (revert reused
-        // rowids) can sit far below the window it was computed for and
-        // silently amputate history once rowids reach it again. Reset
-        // and let the advance recompute it in the current space.
-        if (boundary != -9223372036854775807 and window_used < @divTrunc(eff, 4)) {
+        // Once a boundary is persisted the window is all that matters, so the
+        // sizing scan starts there instead of walking the whole session each
+        // step. A full scan runs again only when the boundary is missing or
+        // looks stale after a revert reused rowids.
+        var rows = try historySizing(a, sid, @max(boundary, 0));
+        var stats = historyStats(rows, boundary);
+        if (boundary != -9223372036854775807 and (rows.len == 0 or boundary > stats.newest)) {
             boundary = -9223372036854775807;
-            window_used = total_used;
+            rows = try historySizing(a, sid, 0);
+            stats = historyStats(rows, boundary);
         }
-        if (window_used > eff) {
+        if (boundary != -9223372036854775807 and stats.window < @divTrunc(eff, 4)) {
+            boundary = -9223372036854775807;
+            rows = try historySizing(a, sid, 0);
+            stats = historyStats(rows, boundary);
+        }
+        if (stats.window > eff) {
             const target = @divTrunc(eff, 2);
             var next: ?i64 = null;
             for (rows) |row| if (row.used <= target) {
@@ -1576,7 +1597,7 @@ fn historyPayload(a: Allocator, sid: Text, model_id: Text, budget: u32, catalog:
             if (next == null) for (rows) |row| if (row.used <= eff) {
                 next = @min(next orelse row.seq, row.seq);
             };
-            const advanced = next orelse newest;
+            const advanced = next orelse stats.newest;
             if (advanced != boundary) {
                 try db.exec("UPDATE origins SET window_seq=? WHERE session=?", &.{ try fmt(a, "{d}", .{advanced}), sid });
                 boundary = advanced;
@@ -1592,7 +1613,7 @@ fn historyPayload(a: Allocator, sid: Text, model_id: Text, budget: u32, catalog:
         \\ ELSE data->'content' END AS parts FROM old
         \\), recent AS (
         \\ SELECT m.rowid AS seq,CASE WHEN m.role='assistant' THEN 'assistant' ELSE 'user' END AS role,m.body,s.request,s.replies,m.id AS mid
-        \\ FROM messages m LEFT JOIN spans s ON m.id=s.message WHERE m.session=?1 AND m.rowid>=coalesce((SELECT max(rowid) FROM messages WHERE session=?1 AND role='compaction'),0)
+        \\ FROM messages m LEFT JOIN spans s ON m.id=s.message WHERE m.session=?1 AND m.rowid>=?8 AND m.rowid>=coalesce((SELECT max(rowid) FROM messages WHERE session=?1 AND role='compaction'),0)
         \\ UNION ALL
         \\ SELECT seq-max(seq) OVER()-1,role,coalesce(data->>'text',
         \\ (SELECT group_concat(value->>'text',char(10)) FROM json_each(parts) WHERE value->>'type'='text'),''),
@@ -1604,8 +1625,7 @@ fn historyPayload(a: Allocator, sid: Text, model_id: Text, budget: u32, catalog:
         \\ coalesce(value->>'$.state.content',value->>'$.state.error','Interrupted'))) FROM json_each(parts) WHERE value->>'type'='tool'),null
         \\ FROM source
         \\), sized AS (
-        \\ SELECT *,sum(length(cast(coalesce(request,(SELECT json_object('role',role,'content',json(content)) FROM message_inputs WHERE id=mid AND content IS NOT NULL),json_object('role',role,'content',body)) AS blob))+coalesce(length(cast(replies AS blob)),0)) OVER(ORDER BY seq DESC) AS used,
-        \\ sum(coalesce((SELECT length(cast(content AS blob)) FROM message_inputs WHERE id=mid),0)) OVER(ORDER BY seq DESC) AS media_used
+        \\ SELECT *,sum(coalesce((SELECT length(cast(content AS blob)) FROM message_inputs WHERE id=mid),0)) OVER(ORDER BY seq DESC) AS media_used
         \\ FROM recent
         \\), entries AS (
         \\ SELECT -9223372036854775807 AS seq,-1 AS position,json_object('role','system','content',CASE WHEN ?5='' THEN coalesce(info->>'system',?6) ELSE coalesce(info->>'system',?6)||char(10,10)||?5 END) AS entry
@@ -1616,7 +1636,7 @@ fn historyPayload(a: Allocator, sid: Text, model_id: Text, budget: u32, catalog:
         \\SELECT json_patch(json_object('model',?2,'stream',json('true'),'messages',json_group_array(json(entry))),
         \\ CASE WHEN json_array_length(?4)>0 THEN json_object('tools',json(?4)) ELSE '{}' END)
         \\FROM (SELECT * FROM entries ORDER BY seq,position)
-    , &.{ sid, model_id, try fmt(a, "{d}", .{@min(3000000, @max(budget, 65536))}), catalog, context, system_default, try fmt(a, "{d}", .{boundary}) });
+    , &.{ sid, model_id, try fmt(a, "{d}", .{@min(3000000, @max(budget, 65536))}), catalog, context, system_default, try fmt(a, "{d}", .{boundary}), try fmt(a, "{d}", .{@max(boundary, 0)}) });
 }
 
 fn insertSession(a: Allocator, sid: Text, title: Text, directory: Text, project: Text, parent_id: ?Text, agent_id: Text, model: Catalog.Ref) !Text {
