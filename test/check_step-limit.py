@@ -6,7 +6,7 @@ calls=[]
 class Provider(hs.BaseHTTPRequestHandler):
  def do_POST(self):
   body=json.loads(self.rfile.read(int(self.headers['Content-Length'])));last=body['messages'][-1];calls.append(last)
-  assert not body.get('tools')
+  assert body.get('tools')
   if last['content']=='go':msg=dict(tool_calls=[dict(id='call1',type='function',function=dict(name='bash',arguments=json.dumps(dict(command='touch forbidden'))))])
   else:msg=dict(content='ack')
   self.send_response(200);self.end_headers();self.wfile.write(json.dumps(dict(choices=[dict(message=msg)])).encode())

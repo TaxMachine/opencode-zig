@@ -1057,14 +1057,14 @@ fn start(sid: Text, recover: ?Text) !*Job {
     // allowance once, before the next request is assembled.
     if (delivered.items.len != 0) try db.exec("DELETE FROM step_counts WHERE session=?", &.{sid});
     const last = try db.query(a,
-        \\SELECT coalesce((SELECT completed FROM step_counts WHERE session=?1),0)+1 >=
-        \\ coalesce((SELECT info->>'steps' FROM profiles JOIN origins ON profiles.id=agent AND profiles.root=(SELECT directory FROM sessions WHERE id=?1) WHERE session=?1),9)
+        \\SELECT (SELECT info->>'steps' FROM profiles JOIN origins ON profiles.id=agent AND profiles.root=(SELECT directory FROM sessions WHERE id=?1) WHERE session=?1) IS NOT NULL AND coalesce((SELECT completed FROM step_counts WHERE session=?1),0)+1 >=
+        \\ (SELECT info->>'steps' FROM profiles JOIN origins ON profiles.id=agent AND profiles.root=(SELECT directory FROM sessions WHERE id=?1) WHERE session=?1)
     , &.{sid});
     job.last_step = job.compaction == null and eq(last, "1");
     try mcp.ensure(db, directory);
-    const catalog = if (job.last_step) "[]" else try catalogFrozen(a, sid, job.workspace.planning, directory);
+    const catalog = try catalogFrozen(a, sid, job.workspace.planning, directory);
     const snapshot = if (job.compaction == null) try instructions.snapshot(db, a, sid, true) else "";
-    const context = if (job.last_step) try std.mem.concat(a, u8, &.{ snapshot, "\nThis is the last step. Answer with the information already gathered; do not call tools." }) else snapshot;
+    const context = if (job.last_step) try std.mem.concat(a, u8, &.{ snapshot, "\nThis is your last step: tools won't run. Reply with what you did, what's left, and what to do next." }) else snapshot;
     const payload = try historyPayload(a, sid, job.route.modelID, budget, catalog, context);
 
     if (recover == null) try db.exec("INSERT INTO savings(session,dropped) SELECT ?1,max(0,coalesce(sum(length(cast(body AS blob))),0)-(SELECT coalesce(sum(length(cast(json_extract(value,'$.content') AS blob))),0) FROM json_each(?2,'$.messages') WHERE json_extract(value,'$.role')!='tool')) FROM messages WHERE session=?1 ON CONFLICT(session) DO UPDATE SET dropped=dropped+excluded.dropped", &.{ sid, payload });
