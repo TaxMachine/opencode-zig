@@ -9,5 +9,5 @@ with tempfile.TemporaryDirectory(dir=TMP) as root:
   c=h.HTTPConnection('127.0.0.1',port,timeout=5);c.request('GET','/api/event',headers=headers);r=c.getresponse();r.readline()
   if len(req('plugin')[1]['data'])<3:
    while b'plugin.updated' not in r.readline():pass
-  plugins=req('plugin/check',{'target':None})[1]['data'];assert len(plugins)==3 and all(i['features']['server'] and i['source']['type']=='local' and i['state']['status']=='active' for i in plugins);assert req('plugin/update',dict(targets=['context-mode']))[0]==400;print('three local wasm sources, active, non-package update rejected')
+  plugins=req('plugin/check',{'target':None})[1]['data'];assert len(plugins)==4 and all(i['features']['server'] and i['source']['type']=='local' and i['state']['status']=='active' for i in plugins);assert req('plugin/update',dict(targets=['context-mode']))[0]==400;print('four local wasm sources, active, non-package update rejected')
  finally:p.terminate();print(p.communicate()[1][:170])

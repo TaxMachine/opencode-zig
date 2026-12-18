@@ -5,7 +5,7 @@ const Request = @import("../net/http.zig").Request;
 const Text = []const u8;
 const Allocator = std.mem.Allocator;
 const Dir = std.Io.Dir;
-const Skill = struct { id: Text, name: Text, path: Text, description: Text = "", content: Text, autoinvoke: bool = true };
+pub const Skill = struct { id: Text, name: Text, path: Text, description: Text = "", content: Text, autoinvoke: bool = true };
 pub const prefix = "/api/experimental/skill/";
 
 fn manifest(id: Text, path: Text, body: Text) Skill {
@@ -27,7 +27,7 @@ fn manifest(id: Text, path: Text, body: Text) Skill {
     return result;
 }
 
-fn collect(io: std.Io, a: Allocator, root: Text) ![]const Skill {
+pub fn collect(io: std.Io, a: Allocator, root: Text) ![]const Skill {
     const home = discovery.env("HOME") orelse return error.Invalid;
     const directories = [_]Text{
         try std.fs.path.join(a, &.{ root, ".opencode/skills" }),

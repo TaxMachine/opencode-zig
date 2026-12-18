@@ -1,7 +1,8 @@
 # Plugins (WASM guests)
 
-The three plugins run as separate WebAssembly modules
-(decisions-governor.wasm, context-mode.wasm, goal.wasm), built from
+The plugins run as separate WebAssembly modules
+(decisions-governor.wasm, context-mode.wasm, goal.wasm,
+skill-evolution.wasm), built from
 the Zig sources in this directory and executed by the host runtime in
 src/plugins-host/runtime.zig. The host creates a fresh Wasmtime store
 per invocation: no imports, no WASI, fuel and memory limits enforced.
@@ -23,6 +24,22 @@ host APIs:
   the search index in its database.
 - goal: the goal state-machine transition rules (numeric hook). The
   host persists goal state and exposes the goal tools.
+- skill-evolution: Hermes-style self-evolving skills. The guest owns
+  skill authoring validation, the advisory linter (oversized-body,
+  incident-log-shape, references-sprawl), provenance, curator lifecycle
+  transitions (active -> stale at 30 days unused -> archived at 90 days,
+  never deleted), and creation-nudge decisions. The host gathers skill
+  files and provenance, applies the write the guest returns, tracks
+  usage, archives by moving files under .archive/, and exposes
+  skill_manage / skill_view / skills_list tools. Created skills land in
+  the managed skills root ($XDG_CONFIG_HOME/opencode/skills/<name>/);
+  existing skills are patched in place wherever they live. The curator
+  only touches agent-created skills in the managed root; locked skills
+  refuse every write. After 5 tool-using executions the host queues a
+  one-shot nudge (op 44) that rides the next prompt, mirroring Hermes'
+  creation nudge. Not yet: Hermes' autonomous background-review fork
+  drafting skills unattended, and its optional write-approval staging
+  gate (writes are free by default here too).
 
 If a guest is missing, fails to load, or errors, routing falls back to
 the previous behaviour (base model, no elision) rather than failing the

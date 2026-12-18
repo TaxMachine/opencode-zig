@@ -1070,7 +1070,12 @@ fn start(sid: Text, recover: ?Text) !*Job {
     try mcp.ensure(db, directory);
     const catalog = try catalogFrozen(a, sid, job.workspace.planning, directory);
     const snapshot = if (job.compaction == null) try instructions.snapshot(db, a, sid, true) else "";
-    const context = if (job.last_step) try std.mem.concat(a, u8, &.{ snapshot, "\nThis is your last step: tools won't run. Reply with what you did, what's left, and what to do next." }) else snapshot;
+    var context = if (job.last_step) try std.mem.concat(a, u8, &.{ snapshot, "\nThis is your last step: tools won't run. Reply with what you did, what's left, and what to do next." }) else snapshot;
+    if (job.compaction == null and registry.get("skill-evolution").active()) {
+        var sctx = hostapi.Ctx{ .db = db, .io = runtimeIo, .models = models.models, .routes = models.routes, .namespace = "skill-evolution" };
+        const pending = hostapi.skillNudgeTake(&sctx, a, sid) catch "";
+        if (pending.len > 0) context = try std.mem.concat(a, u8, &.{ context, "\n", pending });
+    }
     const payload = try historyPayload(a, sid, job.route.modelID, budget, catalog, context);
 
     if (recover == null) try db.exec("INSERT INTO savings(session,dropped) SELECT ?1,max(0,coalesce(sum(length(cast(body AS blob))),0)-(SELECT coalesce(sum(length(cast(json_extract(value,'$.content') AS blob))),0) FROM json_each(?2,'$.messages') WHERE json_extract(value,'$.role')!='tool')) FROM messages WHERE session=?1 ON CONFLICT(session) DO UPDATE SET dropped=dropped+excluded.dropped", &.{ sid, payload });
@@ -1137,6 +1142,10 @@ fn finish(job: *Job) !void {
     const report = if ((results.len == 0 or exhausted) and !job.interrupted.load(.acquire)) try childReport(job, answer) else null;
     try db.exec("COMMIT", &.{});
     const a = job.arena.allocator();
+    if (answer != null and job.compaction == null and registry.get("skill-evolution").active()) {
+        var sctx = hostapi.Ctx{ .db = db, .io = runtimeIo, .models = models.models, .routes = models.routes, .namespace = "skill-evolution" };
+        hostapi.skillNudgeCheck(&sctx, &registry, a, job.session) catch {};
+    }
     if (report) |notification| http.broadcast(notification.event);
     if (answer) |text| {
         if (job.sent == 0) emit(a, "session.text.delta", job.session, job.id, text);
@@ -1329,6 +1338,14 @@ fn pluginCall(a: Allocator, sid: Text, call: agentCall.Wire) !Text {
     if (eq(name, "get_goal_history")) return goalRequest(a, sid, "{\"action\":\"history\"}");
     if (eq(name, "get_goal")) return commandResult(a, sid, "goal", "");
     if (eq(name, "decisions_stats")) return commandResult(a, sid, "decisions-stats", "");
+    if ((eq(name, "skill_manage") or eq(name, "skill_view") or eq(name, "skills_list")) and registry.get("skill-evolution").active()) {
+        const root = try db.query(a, "SELECT directory FROM sessions WHERE id=?", &.{sid});
+        var sctx = hostapi.Ctx{ .db = db, .io = runtimeIo, .models = models.models, .routes = models.routes, .namespace = "skill-evolution" };
+        if (eq(name, "skills_list")) return hostapi.skillManage(&sctx, &registry, a, root, try parse(std.json.Value, a, "{\"action\":\"list\"}"));
+        const input = try parse(struct { action: Text = "", name: Text = "", description: Text = "", content: Text = "", old_string: Text = "", new_string: Text = "", file_path: Text = "", file_content: Text = "" }, a, args);
+        const action = if (eq(name, "skill_view")) "view" else input.action;
+        return hostapi.skillManage(&sctx, &registry, a, root, try parse(std.json.Value, a, try json(a, .{ .action = action, .name = input.name, .description = input.description, .content = input.content, .old_string = input.old_string, .new_string = input.new_string, .file_path = input.file_path, .file_content = input.file_content })));
+    }
     return error.NotFound;
 }
 

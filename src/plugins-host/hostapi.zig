@@ -8,6 +8,8 @@ const Db = @import("../store/database.zig");
 const Catalog = @import("../model/catalog.zig");
 const Registry = @import("registry.zig");
 const http = @import("../net/http.zig");
+const disc = @import("../store/discovery.zig");
+const skillmod = @import("../session/skills.zig");
 const Text = []const u8;
 const Allocator = std.mem.Allocator;
 const Value = std.json.Value;
@@ -570,4 +572,315 @@ pub fn govCharge(ctx: *Ctx, registry: *Registry, a: Allocator, sid: Text, id: Te
     }
     try ctx.db.exec("UPDATE sessions SET goal=? WHERE id=?", &.{ textOf(field(done, "stateText")), sid });
     return field(done, "exhausted") == .bool and field(done, "exhausted").bool;
+}
+
+// --- skill-evolution: host plumbing for the Hermes-style skill_manage loop.
+// The guest decides validation, lint findings, provenance and lifecycle
+// transitions; these wrappers gather skill files plus provenance, apply the
+// write the guest returns (in the managed skills root for created skills,
+// in place for existing ones), and record state.
+pub const skill_namespace = "skill-evolution";
+
+fn skillRoot(a: Allocator) !Text {
+    return disc.path(a, "XDG_CONFIG_HOME", ".config", "opencode/skills");
+}
+
+fn provGet(ctx: *Ctx, a: Allocator, name: Text) !Value {
+    const key = try std.fmt.allocPrint(a, "skill:{s}", .{name});
+    const raw = try ctx.db.query(a, "SELECT coalesce((SELECT value FROM plugin_kv WHERE namespace=? AND key=?),'')", &.{ skill_namespace, key });
+    if (raw.len == 0) return .{ .object = .empty };
+    return std.json.parseFromSliceLeaky(Value, a, raw, .{}) catch Value{ .object = .empty };
+}
+
+fn provPut(ctx: *Ctx, a: Allocator, name: Text, value: Value) !void {
+    const key = try std.fmt.allocPrint(a, "skill:{s}", .{name});
+    try ctx.db.exec("INSERT OR REPLACE INTO plugin_kv(namespace,key,value) VALUES(?,?,?)", &.{ skill_namespace, key, try std.json.Stringify.valueAlloc(a, value, .{}) });
+}
+
+fn provDel(ctx: *Ctx, a: Allocator, name: Text) !void {
+    const key = try std.fmt.allocPrint(a, "skill:{s}", .{name});
+    try ctx.db.exec("DELETE FROM plugin_kv WHERE namespace=? AND key=?", &.{ skill_namespace, key });
+}
+
+fn kvGet(ctx: *Ctx, a: Allocator, key: Text) !Text {
+    return ctx.db.query(a, "SELECT coalesce((SELECT value FROM plugin_kv WHERE namespace=? AND key=?),'')", &.{ skill_namespace, key });
+}
+
+fn kvPut(ctx: *Ctx, key: Text, value: Text) !void {
+    try ctx.db.exec("INSERT OR REPLACE INTO plugin_kv(namespace,key,value) VALUES(?,?,?)", &.{ skill_namespace, key, value });
+}
+
+fn skillDrive(ctx: *Ctx, registry: *Registry, a: Allocator, operation: u32, input: Value) !Value {
+    if (!registry.get(skill_namespace).active()) return error.NotFound;
+    return drive(a, registry.get(skill_namespace), operation, input, ctx);
+}
+
+fn isManaged(a: Allocator, path: Text) bool {
+    const root = skillRoot(a) catch return false;
+    return std.mem.startsWith(u8, path, root) and path.len > root.len and path[root.len] == '/';
+}
+
+fn mergedSkills(ctx: *Ctx, a: Allocator, root: Text, list: []const skillmod.Skill) !Value {
+    _ = root;
+    var arr: std.json.Array = .init(a);
+    for (list) |skill| {
+        const prov = try provGet(ctx, a, skill.id);
+        var obj: std.json.ObjectMap = .empty;
+        try obj.put(a, "name", .{ .string = skill.id });
+        try obj.put(a, "description", .{ .string = skill.description });
+        try obj.put(a, "path", .{ .string = skill.path });
+        try obj.put(a, "managed", .{ .bool = isManaged(a, skill.path) });
+        try obj.put(a, "created_by", field(prov, "created_by"));
+        try obj.put(a, "created", field(prov, "created"));
+        try obj.put(a, "last_used", field(prov, "last_used"));
+        try obj.put(a, "state", field(prov, "state"));
+        try obj.put(a, "views", field(prov, "views"));
+        try obj.put(a, "patches", field(prov, "patches"));
+        try obj.put(a, "locked", field(prov, "locked"));
+        try arr.append(.{ .object = obj });
+    }
+    return .{ .array = arr };
+}
+
+fn writeAtomic(io: std.Io, a: Allocator, path: Text, content: Text) !void {
+    const cwd = std.Io.Dir.cwd();
+    const parent = std.fs.path.dirname(path) orelse return error.Invalid;
+    cwd.createDirPath(io, parent) catch {};
+    const original = cwd.statFile(io, path, .{ .follow_symlinks = false }) catch |err| if (err == error.FileNotFound) null else return err;
+    if (original) |stat| if (stat.kind != .file) return error.Invalid;
+    var dest = try cwd.createFileAtomic(io, path, .{ .replace = original != null });
+    defer dest.deinit(io);
+    try dest.file.writeStreamingAll(io, content);
+    if (original) |stat| {
+        try dest.file.setPermissions(io, stat.permissions);
+        try dest.replace(io);
+    } else try dest.link(io);
+    _ = a;
+}
+
+fn archiveSkill(io: std.Io, a: Allocator, path: Text, managed_root: Text) void {
+    const cwd = std.Io.Dir.cwd();
+    cwd.createDirPath(io, std.fs.path.join(a, &.{ managed_root, ".archive" }) catch return) catch return;
+    const parent = std.fs.path.dirname(path) orelse return;
+    var dir = std.Io.Dir.openDirAbsolute(io, parent, .{}) catch return;
+    defer dir.close(io);
+    const base = std.fs.path.basename(path);
+    const dest = std.fs.path.join(a, &.{ ".archive", base }) catch return;
+    dir.rename(base, dir, dest, io) catch {};
+}
+
+const CurateOutcome = struct { note: Text = "", moved: bool = false };
+
+fn curateApply(ctx: *Ctx, registry: *Registry, a: Allocator, root: Text, list: []const skillmod.Skill) CurateOutcome {
+    var input = objOf(a);
+    input.put(a, "now", .{ .integer = http.nowMs() }) catch return .{};
+    input.put(a, "skills", mergedSkills(ctx, a, root, list) catch return .{}) catch return .{};
+    const done = skillDrive(ctx, registry, a, 42, .{ .object = input }) catch return .{};
+    const transitions = field(done, "transitions");
+    if (transitions != .array or transitions.array.items.len == 0) return .{};
+    var parts: std.ArrayList(Text) = .empty;
+    var moved = false;
+    const managed_root = skillRoot(a) catch return .{};
+    for (transitions.array.items) |t| {
+        const name = textOf(field(t, "name"));
+        const to = textOf(field(t, "to"));
+        var prov = provGet(ctx, a, name) catch Value{ .object = .empty };
+        if (prov == .object) {
+            prov.object.put(a, "state", .{ .string = to }) catch continue;
+            provPut(ctx, a, name, prov) catch continue;
+        }
+        if (std.mem.eql(u8, to, "archived")) {
+            for (list) |skill| if (std.mem.eql(u8, skill.id, name)) {
+                archiveSkill(ctx.io, a, skill.path, managed_root);
+                moved = true;
+            };
+        }
+        const line = std.fmt.allocPrint(a, "{s} {s}", .{ to, name }) catch continue;
+        parts.append(a, line) catch continue;
+    }
+    if (parts.items.len == 0) return .{};
+    const joined = std.mem.join(a, "; ", parts.items) catch return .{};
+    return .{ .note = std.fmt.allocPrint(a, "Curator: {s}.\n", .{joined}) catch return .{}, .moved = moved };
+}
+
+fn skillFiles(ctx: *Ctx, a: Allocator, skill_path: Text) !Value {
+    var arr: std.json.Array = .init(a);
+    const base = std.fs.path.dirname(skill_path) orelse return .{ .array = arr };
+    const cwd = std.Io.Dir.cwd();
+    for ([_][]const u8{ "references", "templates", "scripts" }) |sub| {
+        var dir = cwd.openDir(ctx.io, std.fs.path.join(a, &.{ base, sub }) catch continue, .{ .iterate = true }) catch continue;
+        defer dir.close(ctx.io);
+        var it = dir.iterate();
+        while (it.next(ctx.io) catch null) |entry| {
+            if (entry.kind != .file) continue;
+            const rel = std.fs.path.join(a, &.{ sub, entry.name }) catch continue;
+            try arr.append(.{ .object = blk: {
+                var o: std.json.ObjectMap = .empty;
+                try o.put(a, "path", .{ .string = rel });
+                break :blk o;
+            } });
+        }
+    }
+    return .{ .array = arr };
+}
+
+fn touchSkill(ctx: *Ctx, a: Allocator, name: Text) void {
+    const prov = provGet(ctx, a, name) catch return;
+    if (prov != .object) initializeProv(ctx, a, name, prov) catch return else {
+        var p = prov.object;
+        p.put(a, "last_used", .{ .integer = http.nowMs() }) catch return;
+        const views = intOf(field(prov, "views")) + 1;
+        p.put(a, "views", .{ .integer = views }) catch return;
+        p.put(a, "state", .{ .string = "active" }) catch return;
+        provPut(ctx, a, name, .{ .object = p }) catch return;
+    }
+}
+
+fn initializeProv(ctx: *Ctx, a: Allocator, name: Text, prov: Value) !void {
+    var p: std.json.ObjectMap = .empty;
+    try p.put(a, "created_by", .{ .string = "agent" });
+    try p.put(a, "created", .{ .integer = http.nowMs() });
+    try p.put(a, "last_used", .{ .integer = http.nowMs() });
+    try p.put(a, "views", .{ .integer = 1 });
+    try p.put(a, "patches", .{ .integer = 0 });
+    try p.put(a, "locked", .{ .bool = false });
+    try p.put(a, "state", .{ .string = "active" });
+    try provPut(ctx, a, name, .{ .object = p });
+    _ = prov;
+}
+
+fn warningsSuffix(a: Allocator, done: Value) !Text {
+    const warns = field(done, "warnings");
+    if (warns != .array or warns.array.items.len == 0) return "";
+    var parts: std.ArrayList(Text) = .empty;
+    for (warns.array.items) |w| {
+        try parts.append(a, try std.fmt.allocPrint(a, "Warning [{s}]: {s}", .{ textOf(field(w, "rule")), textOf(field(w, "message")) }));
+    }
+    const joined = try std.mem.join(a, "\n", parts.items);
+    return try std.fmt.allocPrint(a, "\n{s}", .{joined});
+}
+
+pub fn skillManage(ctx: *Ctx, registry: *Registry, a: Allocator, root: Text, input: Value) !Text {
+    if (!registry.get(skill_namespace).active()) return error.NotFound;
+    const action = textOf(field(input, "action"));
+    const name = textOf(field(input, "name"));
+    var list = try skillmod.collect(ctx.io, a, root);
+    const curated = curateApply(ctx, registry, a, root, list);
+    if (curated.moved) list = try skillmod.collect(ctx.io, a, root);
+    ctx.namespace = skill_namespace;
+
+    if (std.mem.eql(u8, action, "list")) {
+        var in2 = objOf(a);
+        try in2.put(a, "skills", try mergedSkills(ctx, a, root, list));
+        const done = skillDrive(ctx, registry, a, 41, .{ .object = in2 }) catch |err| return try std.fmt.allocPrint(a, "skills_list failed ({t}).", .{err});
+        const text = textOf(field(done, "text"));
+        return if (curated.note.len > 0) try std.fmt.allocPrint(a, "{s}{s}", .{ curated.note, text }) else text;
+    }
+    if (std.mem.eql(u8, action, "view")) {
+        const skill = for (list) |entry| {
+            if (std.mem.eql(u8, entry.id, name)) break entry;
+        } else return try std.fmt.allocPrint(a, "Skill {s} not found. Use skills_list to see available skills.", .{name});
+        touchSkill(ctx, a, skill.id);
+        const file_path = textOf(field(input, "file_path"));
+        if (file_path.len > 0) {
+            if (std.mem.indexOf(u8, file_path, "..") != null or std.fs.path.isAbsolute(file_path)) return "Invalid file_path.";
+            const base = std.fs.path.dirname(skill.path) orelse return error.Invalid;
+            const full = try std.fs.path.join(a, &.{ base, file_path });
+            const data = std.Io.Dir.cwd().readFileAlloc(ctx.io, full, a, .limited(524288)) catch return try std.fmt.allocPrint(a, "No such file {s} in skill {s}.", .{ file_path, name });
+            return data;
+        }
+        return try std.fmt.allocPrint(a, "Skill: {s}\nBase directory: {s}\n{s}", .{ skill.name, std.fs.path.dirname(skill.path) orelse root, skill.content });
+    }
+
+    const found: ?skillmod.Skill = for (list) |entry| {
+        if (std.mem.eql(u8, entry.id, name)) break entry;
+    } else null;
+    var existing_obj: std.json.ObjectMap = .empty;
+    if (found) |skill| {
+        const raw_content = std.Io.Dir.cwd().readFileAlloc(ctx.io, skill.path, a, .limited(524288)) catch skill.content;
+        try existing_obj.put(a, "content", .{ .string = raw_content });
+        try existing_obj.put(a, "description", .{ .string = skill.description });
+        try existing_obj.put(a, "managed", .{ .bool = isManaged(a, skill.path) });
+        try existing_obj.put(a, "files", try skillFiles(ctx, a, skill.path));
+        try existing_obj.put(a, "provenance", try provGet(ctx, a, skill.id));
+    }
+    var in2 = objOf(a);
+    try in2.put(a, "action", .{ .string = action });
+    try in2.put(a, "name", .{ .string = name });
+    try in2.put(a, "description", field(input, "description"));
+    try in2.put(a, "content", field(input, "content"));
+    try in2.put(a, "old_string", field(input, "old_string"));
+    try in2.put(a, "new_string", field(input, "new_string"));
+    try in2.put(a, "file_path", field(input, "file_path"));
+    try in2.put(a, "file_content", field(input, "file_content"));
+    try in2.put(a, "now", .{ .integer = http.nowMs() });
+    try in2.put(a, "existing", if (found != null) Value{ .object = existing_obj } else .null);
+    const done = skillDrive(ctx, registry, a, 40, .{ .object = in2 }) catch |err| return try std.fmt.allocPrint(a, "skill_manage failed ({t}).", .{err});
+    const result_text = textOf(field(done, "text"));
+    if (field(done, "error") == .string) return result_text;
+    const write = field(done, "write");
+    const kind = textOf(field(write, "kind"));
+    const cwd = std.Io.Dir.cwd();
+    if (std.mem.eql(u8, kind, "replace")) {
+        const content = textOf(field(write, "content"));
+        const path = if (found) |skill| skill.path else try std.fs.path.join(a, &.{ try skillRoot(a), name, "SKILL.md" });
+        try writeAtomic(ctx.io, a, path, content);
+    } else if (std.mem.eql(u8, kind, "delete")) {
+        if (found) |skill| {
+            cwd.deleteFile(ctx.io, skill.path) catch {};
+            if (std.mem.endsWith(u8, skill.path, "/SKILL.md")) {
+                if (std.fs.path.dirname(skill.path)) |dir| cwd.deleteTree(ctx.io, dir) catch {};
+            }
+        }
+    } else if (std.mem.eql(u8, kind, "write_file") or std.mem.eql(u8, kind, "remove_file")) {
+        const file_path = textOf(field(write, "file_path"));
+        if (found) |skill| {
+            const base = std.fs.path.dirname(skill.path) orelse return error.Invalid;
+            const full = try std.fs.path.join(a, &.{ base, file_path });
+            if (std.mem.eql(u8, kind, "write_file")) {
+                try writeAtomic(ctx.io, a, full, textOf(field(write, "file_content")));
+            } else cwd.deleteFile(ctx.io, full) catch {};
+        }
+    }
+    if (field(done, "delete_provenance") == .bool and field(done, "delete_provenance").bool) {
+        try provDel(ctx, a, name);
+    } else if (field(done, "provenance") == .object) {
+        try provPut(ctx, a, name, field(done, "provenance"));
+    }
+    http.broadcast("{\"type\":\"skill.updated\"}");
+    const suffix = try warningsSuffix(a, done);
+    const with_note = if (curated.note.len > 0) try std.fmt.allocPrint(a, "{s}{s}", .{ curated.note, result_text }) else result_text;
+    return if (suffix.len > 0) try std.fmt.allocPrint(a, "{s}{s}", .{ with_note, suffix }) else with_note;
+}
+
+/// Hermes creation nudge: once a session has run enough tool-using steps
+/// since the last nudge, guest op 44 decides whether to queue a one-shot
+/// reminder that the next execution picks up (see skillNudgeTake).
+pub fn skillNudgeCheck(ctx: *Ctx, registry: *Registry, a: Allocator, sid: Text) !void {
+    if (!registry.get(skill_namespace).active()) return;
+    ctx.namespace = skill_namespace;
+    const cursor_key = try std.fmt.allocPrint(a, "cursor:{s}", .{sid});
+    const steps_text = try ctx.db.query(a,
+        \\SELECT count(*) FROM spans JOIN messages ON messages.id=spans.message
+        \\ WHERE session=?1 AND messages.rowid>coalesce((SELECT CAST(value AS INTEGER) FROM plugin_kv WHERE namespace=?2 AND key=?3),0)
+    , &.{ sid, skill_namespace, cursor_key });
+    const steps = std.fmt.parseInt(i64, steps_text, 10) catch return;
+    if (steps == 0) return;
+    var input = objOf(a);
+    try input.put(a, "steps_since", .{ .integer = steps });
+    const done = try skillDrive(ctx, registry, a, 44, .{ .object = input });
+    if (field(done, "due") != .bool or !field(done, "due").bool) return;
+    const pending_key = try std.fmt.allocPrint(a, "nudge:{s}", .{sid});
+    try kvPut(ctx, pending_key, textOf(field(done, "text")));
+    const max_row = try ctx.db.query(a, "SELECT coalesce(max(rowid),0) FROM messages WHERE session=?", &.{sid});
+    try kvPut(ctx, cursor_key, max_row);
+}
+
+pub fn skillNudgeTake(ctx: *Ctx, a: Allocator, sid: Text) !Text {
+    ctx.namespace = skill_namespace;
+    const pending_key = try std.fmt.allocPrint(a, "nudge:{s}", .{sid});
+    const pending = try kvGet(ctx, a, pending_key);
+    if (pending.len == 0) return "";
+    try ctx.db.exec("DELETE FROM plugin_kv WHERE namespace=? AND key=?", &.{ skill_namespace, pending_key });
+    return pending;
 }

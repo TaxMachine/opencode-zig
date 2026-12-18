@@ -46,6 +46,9 @@ pub fn systemPrompt(a: Allocator, tools: Text, model_id: Text) !Text {
     if (std.mem.indexOf(u8, tools, "\"edit\"") != null) {
         try guidance.append(a, "- Use the edit tool for targeted changes to existing text files. It replaces the exact text in `oldString` with `newString`, and the values must differ. By default, `oldString` must occur exactly once. If it occurs multiple times, include more context to uniquely identify the instance.");
     }
+    if (std.mem.indexOf(u8, tools, "\"skill_manage\"") != null) {
+        try guidance.append(a, "- Use skill_manage to save or improve reusable skills when you work out a non-trivial workflow worth repeating, hit errors or dead ends and find the working path, or the user corrects your approach. Prefer targeted patches over full rewrites. Skills capture lessons, not logs: generalizable rules, the commands that work, and how to verify.");
+    }
     const joined = try std.mem.join(a, "\n", guidance.items);
     var text = try renderFragment(a, system_txt, joined);
     if (std.ascii.indexOfIgnoreCase(model_id, "muse-ember") != null) {
@@ -92,6 +95,17 @@ pub fn catalog(a: Allocator, registry: *const @import("../plugins-host/registry.
         try list.append(a, .{ .function = .{ .name = "ctx_search", .description = "Search indexed material in this session.", .parameters = query } });
         try list.append(a, .{ .function = .{ .name = "ctx_index", .description = "Save text in this session's index for future searches.", .parameters = index } });
     }
+    if (registry.get("skill-evolution").active()) {
+        try list.append(a, .{ .function = .{ .name = "skills_list", .description = "List available skills (name, description, provenance/lifecycle state) without loading their content. Check here before creating a skill.", .parameters = empty } });
+        const view_schema = try std.json.parseFromSliceLeaky(std.json.Value, a,
+            \\{"type":"object","properties":{"name":{"type":"string","description":"Skill identifier as shown by skills_list."},"file_path":{"type":"string","description":"Optional supporting file under references/, templates/ or scripts/ to load instead of SKILL.md."}},"required":["name"],"additionalProperties":false}
+        , .{});
+        try list.append(a, .{ .function = .{ .name = "skill_view", .description = "Load a skill's full SKILL.md content (or one supporting file) into context.", .parameters = view_schema } });
+        const manage_schema = try std.json.parseFromSliceLeaky(std.json.Value, a,
+            \\{"type":"object","additionalProperties":false,"required":["action","name"],"properties":{"action":{"type":"string","enum":["create","patch","edit","delete","write_file","remove_file","lock","unlock"],"description":"create new; patch targeted fix (preferred); edit full rewrite; delete remove; write_file/remove_file supporting files; lock/unlock freeze a skill."},"name":{"type":"string","description":"Skill identifier: lowercase letters, digits, '-' or '_'."},"description":{"type":"string","description":"create only: one-line summary shown in the skill index."},"content":{"type":"string","description":"create: full SKILL.md (frontmatter added if missing). patch/edit: full replacement body."},"old_string":{"type":"string","description":"patch only: exact text to replace; must occur exactly once."},"new_string":{"type":"string","description":"patch only: replacement text."},"file_path":{"type":"string","description":"write_file/remove_file: references/, templates/ or scripts/ plus filename."},"file_content":{"type":"string","description":"write_file only: file content."}}}
+        , .{});
+        try list.append(a, .{ .function = .{ .name = "skill_manage", .description = "Create, patch, edit or delete the agent's own skills (procedural memory), like Hermes skill_manage. Save a skill when you work out a non-trivial workflow worth repeating, find the working path after errors or dead ends, or the user corrects your approach. Prefer targeted patches over full rewrites, check skills_list first to avoid duplicates, and capture lessons not logs: generalizable rules plus why, commands that work, and how to verify — no incident narration, PR/issue numbers or dates.", .parameters = manage_schema } });
+    }
     try list.append(a, .{ .function = .{ .name = "git_diff", .description = "Read the working diff against HEAD", .parameters = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"type\":\"object\",\"properties\":{},\"required\":[],\"additionalProperties\":false}", .{}) } });
     try list.append(a, .{ .function = .{ .name = "git_status", .description = "Get the repository status", .parameters = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"type\":\"object\",\"properties\":{},\"required\":[],\"additionalProperties\":false}", .{}) } });
     try list.append(a, .{ .function = .{ .name = "bash", .description = "Run a shell command in the workspace", .parameters = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"}},\"required\":[\"command\"],\"additionalProperties\":false}", .{}) } });
@@ -136,7 +150,7 @@ pub const Result = struct {
 };
 
 pub fn planTool(name: Text) bool {
-    for ([_]Text{ "read", "list", "git_status", "git_diff", "ctx_search", "ctx_resume", "ctx_stats", "ctx_doctor", "get_goal", "get_goal_history", "decisions_stats" }) |allowed| {
+    for ([_]Text{ "read", "list", "git_status", "git_diff", "ctx_search", "ctx_resume", "ctx_stats", "ctx_doctor", "get_goal", "get_goal_history", "decisions_stats", "skill_view", "skills_list" }) |allowed| {
         if (std.mem.eql(u8, name, allowed)) return true;
     }
     return false;
