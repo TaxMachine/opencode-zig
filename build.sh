@@ -11,6 +11,8 @@ if ! test -f out/runtime/lib/libwasmtime.so; then
 fi
 for source in plugins/*.zig; do
     test -f "$source" || continue
+    # plugin.zig is the guest SDK modules import, not a standalone guest.
+    case "$source" in plugins/plugin.zig) continue ;; esac
     zig build-exe -j1 -O ReleaseSmall -target wasm32-freestanding -fno-entry -rdynamic --stack 65536 --max-memory=2097152 "$source" -femit-bin="out/${source%.zig}.wasm"
 done
 if ls out/plugins/*.wasm >/dev/null 2>&1; then

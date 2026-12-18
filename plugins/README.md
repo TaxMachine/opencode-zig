@@ -28,3 +28,51 @@ If a guest is missing, fails to load, or errors, routing falls back to
 the previous behaviour (base model, no elision) rather than failing the
 session. Oversized governor inputs are truncated by the host before
 dispatch; the guest is the only implementation of the transforms.
+
+## Writing a plugin
+
+`plugin.zig` is the guest SDK. A plugin is one Zig file in this
+directory; `build.sh` picks it up automatically and the host loads it
+at startup. Implement the handlers, register them at comptime, and the
+host ABI exports (`hook`, `alloc`, `invoke2`) plus the wasm memory
+export come from the SDK:
+
+```zig
+const plugin = @import("plugin.zig");
+
+fn hook(a: u32, b: u32, c: u32, d: u32) u32 {
+    // a == 0xffffffff is the host asking for the text-transform scratch
+    // offset (see below); other operations are yours to define.
+    if (a == 0xffffffff) return plugin.scratchOffset();
+    return 0;
+}
+
+fn text(op: u32, s1: []const u8, s2: []const u8) []const u8 {
+    const a = plugin.allocator();
+    _ = a;
+    return switch (op) {
+        else => "",
+    };
+}
+
+comptime {
+    _ = plugin.Base(hook, text); // pass null for text when hook-only
+}
+```
+
+- The numeric hook is what `Module.run` calls; return 0 for unknown
+  operations. For the in-place text-transform ABI (`Module.transform`),
+  return `plugin.scratchOffset()` for operation `0xffffffff`; the host
+  then writes up to 16 KiB into `plugin.scratch` and calls
+  `hook(op, len, limit, 0)`, reading `len` UTF-8 bytes back.
+- The string ABI (`Module.callText`) calls `text` with both inputs
+  already decoded; return the output bytes (they must be valid UTF-8 and
+  live in `plugin.allocator()` memory, which the host copies out).
+- `plugin.json` provides the envelope helpers the existing plugins use:
+  `field`, `text`, `int`, `encode`, `parse`.
+- Do not export `hook`, `alloc`, `invoke2` or `memory` yourself;
+  `plugin.Base` owns those names.
+
+`goal.zig` is a minimal working example built on the SDK. The other two
+plugins predate it and still carry their own ABI boilerplate; converting
+them is optional.

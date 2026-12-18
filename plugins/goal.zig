@@ -22,21 +22,16 @@ fn transition(action: u32, current: u32, used: u32, budget: u32) u32 {
     return @intFromEnum(next);
 }
 
-export fn hook(action: u32, current: u32, used: u32, budget: u32) u32 {
+fn hook(action: u32, current: u32, used: u32, budget: u32) u32 {
     return transition(action, current, used, budget);
 }
 
-const GValue = std.json.Value;
-var arena: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
-
-export fn alloc(len: u32) u32 {
-    const buf = arena.allocator().alloc(u8, len) catch return 0;
-    return @intCast(@intFromPtr(buf.ptr));
-}
-
-fn encode(a: std.mem.Allocator, v: GValue) []const u8 {
-    return std.json.Stringify.valueAlloc(a, v, .{}) catch return "";
-}
+const plugin = @import("plugin.zig");
+const GValue = plugin.Value;
+const gfield = plugin.json.field;
+const gtext = plugin.json.text;
+const gint = plugin.json.int;
+const encode = plugin.json.encode;
 
 fn validatePlan(a: std.mem.Allocator, plan: GValue, old: ?GValue) []const u8 {
     if (plan != .object) return "Invalid";
@@ -66,15 +61,13 @@ fn validatePlan(a: std.mem.Allocator, plan: GValue, old: ?GValue) []const u8 {
     return "ok";
 }
 
-export fn invoke2(op: u32, p1: u32, l1: u32, p2: u32, l2: u32) u64 {
-    const a = arena.allocator();
-    const s1: []const u8 = if (l1 == 0) "" else @as([*]const u8, @ptrFromInt(p1))[0..l1];
-    const s2: []const u8 = if (l2 == 0) "" else @as([*]const u8, @ptrFromInt(p2))[0..l2];
-    const out: []const u8 = switch (op) {
+fn text(op: u32, s1: []const u8, s2: []const u8) []const u8 {
+    const a = plugin.allocator();
+    return switch (op) {
         10 => blk: {
             const plan = std.json.parseFromSliceLeaky(GValue, a, s1, .{}) catch break :blk "Invalid";
             var old: ?GValue = null;
-            if (l2 > 0) old = std.json.parseFromSliceLeaky(GValue, a, s2, .{}) catch null;
+            if (s2.len > 0) old = std.json.parseFromSliceLeaky(GValue, a, s2, .{}) catch null;
             break :blk validatePlan(a, plan, old);
         },
         40 => blk: {
@@ -95,8 +88,12 @@ export fn invoke2(op: u32, p1: u32, l1: u32, p2: u32, l2: u32) u64 {
         },
         else => "",
     };
-    return (@as(u64, @intCast(out.len)) << 32) | @as(u64, @intCast(@intFromPtr(out.ptr)));
 }
+
+comptime {
+    _ = plugin.Base(hook, text);
+}
+
 const GoalS = struct {
     id: []const u8 = "",
     objective: []const u8 = "",
@@ -142,19 +139,6 @@ const InputS = struct {
     revisit_evidence: ?[]const u8 = null,
     goal_id: ?[]const u8 = null,
 };
-fn gfield(obj: GValue, name: []const u8) GValue {
-    return if (obj == .object) obj.object.get(name) orelse .null else .null;
-}
-fn gtext(v: GValue) []const u8 {
-    return if (v == .string) v.string else "";
-}
-fn gint(v: GValue) i64 {
-    return switch (v) {
-        .integer => |x| x,
-        .float => |x| @intFromFloat(x),
-        else => 0,
-    };
-}
 fn accrueG(goal: *GoalS, now: u64) void {
     if (goal.active_since) |since| goal.elapsed_seconds +|= now -| since;
     goal.active_since = if (goal.state == 1) now else null;
