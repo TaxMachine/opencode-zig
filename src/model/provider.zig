@@ -163,11 +163,16 @@ pub const Job = struct {
         self.failure = .{ .category = kind, .statusCode = status, .code = if (code.len > 0) code else kind, .message = str(err, "message") orelse kind, .retryAfterMs = @max(0, retry) *| 1000, .isRetryable = std.mem.eql(u8, kind, "RateLimit") or std.mem.eql(u8, kind, "Provider") };
     }
     fn withCacheKey(a: std.mem.Allocator, payload: [:0]const u8, protocol: @import("catalog.zig").Protocol, key: Text, endpoint: [:0]const u8) ![:0]const u8 {
-        if (protocol != .responses) return payload;
+        // Route repeat prefixes to the same provider cache shard: Responses
+        // everywhere, Chat Completions only to OpenAI itself (third-party
+        // OpenAI-compatible gateways may reject unknown body fields).
+        const is_responses = protocol == .responses;
+        const is_openai_chat = protocol == .chat and std.mem.indexOf(u8, endpoint, "api.openai.com") != null;
+        if (!is_responses and !is_openai_chat) return payload;
         var parsed = std.json.parseFromSliceLeaky(std.json.Value, a, payload, .{}) catch return payload;
         if (parsed != .object) return payload;
         var changed = false;
-        if (!parsed.object.contains("include") and std.mem.indexOf(u8, endpoint, "opencode.ai") != null) {
+        if (is_responses and !parsed.object.contains("include") and std.mem.indexOf(u8, endpoint, "opencode.ai") != null) {
             var include: std.json.Array = .init(a);
             try include.append(.{ .string = "reasoning.encrypted_content" });
             try parsed.object.put(a, "include", .{ .array = include });

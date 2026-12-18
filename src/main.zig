@@ -953,15 +953,19 @@ fn bootResume(a: Allocator, sid: Text) !void {
 // whole cached history on every step. The claim marks execution
 // lifetime; a 10-minute age cap refreshes stuck claims.
 const CatalogSlot = struct { sid: ?Text = null, text: Text = "", at: i64 = 0 };
-var catalog_slots: [8]CatalogSlot = @splat(.{});
+var catalog_slots: [32]CatalogSlot = @splat(.{});
 var catalog_next: usize = 0;
 fn catalogFrozen(a: Allocator, sid: Text, planning: bool, directory: Text) !Text {
     const now = http.nowMs();
     for (&catalog_slots) |*slot| {
         if (slot.sid) |held| {
-            if (!eq(held, sid) or now - slot.at >= 600000) continue;
+            if (!eq(held, sid)) continue;
+            // An active claim means an execution is mid-flight: its tool
+            // catalog must stay byte-identical between steps regardless of
+            // age, or the provider prefix cache (and prompt prefix) busts.
             const active = db.query(a, "SELECT EXISTS(SELECT 1 FROM claims WHERE session=?)", &.{sid}) catch "0";
             if (eq(active, "1")) return slot.text;
+            if (now - slot.at < 600000) return slot.text;
         }
     }
     const built = try agent.catalog(a, &registry, planning, directory, browser.available(sid));
@@ -1070,13 +1074,33 @@ fn start(sid: Text, recover: ?Text) !*Job {
     try mcp.ensure(db, directory);
     const catalog = try catalogFrozen(a, sid, job.workspace.planning, directory);
     const snapshot = if (job.compaction == null) try instructions.snapshot(db, a, sid, true) else "";
-    var context = if (job.last_step) try std.mem.concat(a, u8, &.{ snapshot, "\nThis is your last step: tools won't run. Reply with what you did, what's left, and what to do next." }) else snapshot;
-    if (job.compaction == null and registry.get("skill-evolution").active()) {
+    const context = if (job.last_step) try std.mem.concat(a, u8, &.{ snapshot, "\nThis is your last step: tools won't run. Reply with what you did, what's left, and what to do next." }) else snapshot;
+    const base_payload = try historyPayload(a, sid, job.route.modelID, budget, catalog, context);
+    // The skill-writing nudge rides as a trailing ephemeral user message,
+    // never inside the system prefix: mutable fields ahead of the immutable
+    // tools+history prefix would bust the provider cache for one reminder.
+    const payload = if (job.compaction == null and registry.get("skill-evolution").active()) blk: {
         var sctx = hostapi.Ctx{ .db = db, .io = runtimeIo, .models = models.models, .routes = models.routes, .namespace = "skill-evolution" };
-        const pending = hostapi.skillNudgeTake(&sctx, a, sid) catch "";
-        if (pending.len > 0) context = try std.mem.concat(a, u8, &.{ context, "\n", pending });
-    }
-    const payload = try historyPayload(a, sid, job.route.modelID, budget, catalog, context);
+        const pending = hostapi.skillNudgePeek(&sctx, a, sid) catch "";
+        // Only at a natural turn boundary (tail is the user's prompt): after
+        // tool results a trailing user message reads as an interruption.
+        const at_boundary = blk2: {
+            const parsed = parse(std.json.Value, a, base_payload) catch break :blk2 false;
+            if (parsed != .object) break :blk2 false;
+            const messages = parsed.object.get("messages") orelse break :blk2 false;
+            if (messages != .array or messages.array.items.len == 0) break :blk2 false;
+            const tail = messages.array.items[messages.array.items.len - 1];
+            break :blk2 tail == .object and blk3: {
+                const role = tail.object.get("role") orelse break :blk3 false;
+                break :blk3 role == .string and eq(role.string, "user");
+            };
+        };
+        if (pending.len > 0 and at_boundary) {
+            _ = hostapi.skillNudgeTake(&sctx, a, sid) catch "";
+            break :blk appendTrailingUser(a, base_payload, pending) catch base_payload;
+        }
+        break :blk base_payload;
+    } else base_payload;
 
     if (recover == null) try db.exec("INSERT INTO savings(session,dropped) SELECT ?1,max(0,coalesce(sum(length(cast(body AS blob))),0)-(SELECT coalesce(sum(length(cast(json_extract(value,'$.content') AS blob))),0) FROM json_each(?2,'$.messages') WHERE json_extract(value,'$.role')!='tool')) FROM messages WHERE session=?1 ON CONFLICT(session) DO UPDATE SET dropped=dropped+excluded.dropped", &.{ sid, payload });
     const request = if (job.compaction != null) try compact.request(db, a, payload) else payload;
@@ -1575,6 +1599,18 @@ fn historySizing(a: Allocator, sid: Text, msg_floor: i64) ![]HistoryRow {
     return parse([]HistoryRow, a, sized_rows);
 }
 
+fn appendTrailingUser(a: Allocator, payload: Text, text: Text) !Text {
+    var parsed = try parse(std.json.Value, a, payload);
+    if (parsed != .object) return payload;
+    const messages = parsed.object.getPtr("messages") orelse return payload;
+    if (messages.* != .array) return payload;
+    var entry: std.json.ObjectMap = .empty;
+    try entry.put(a, "role", .{ .string = "user" });
+    try entry.put(a, "content", .{ .string = text });
+    try messages.*.array.append(.{ .object = entry });
+    return try json(a, parsed);
+}
+
 fn historyPayload(a: Allocator, sid: Text, model_id: Text, budget: u32, catalog: Text, context: Text) !Text {
     const directory = try db.query(a, "SELECT directory FROM sessions WHERE id=?", &.{sid});
     const git_path = try std.fs.path.join(a, &.{ directory, ".git" });
@@ -1645,8 +1681,9 @@ fn historyPayload(a: Allocator, sid: Text, model_id: Text, budget: u32, catalog:
         \\ SELECT *,sum(coalesce((SELECT length(cast(content AS blob)) FROM message_inputs WHERE id=mid),0)) OVER(ORDER BY seq DESC) AS media_used
         \\ FROM recent
         \\), entries AS (
-        \\ SELECT -9223372036854775807 AS seq,-1 AS position,json_object('role','system','content',CASE WHEN ?5='' THEN coalesce(info->>'system',?6) ELSE coalesce(info->>'system',?6)||char(10,10)||?5 END) AS entry
+        \\ SELECT -9223372036854775807 AS seq,-1 AS position,json_object('role','system','content',coalesce(info->>'system',?6)) AS entry
         \\ FROM profiles JOIN origins ON profiles.id=agent AND profiles.root=(SELECT directory FROM sessions WHERE id=?1) WHERE session=?1 AND (info->>'system' IS NOT NULL OR agent IN ('build','plan'))
+        \\ UNION ALL SELECT -9223372036854775806 AS seq,0 AS position,json_object('role','system','content',?5) AS entry WHERE ?5!=''
         \\ UNION ALL SELECT seq,0 AS position,coalesce(request,(SELECT json_object('role',role,'content',json(content)) FROM message_inputs WHERE id=mid AND content IS NOT NULL),json_object('role',role,'content',body)) AS entry FROM sized WHERE seq>=?7 AND media_used<=29360128
         \\ UNION ALL SELECT seq,part.key+1,part.value FROM sized,json_each(replies) AS part WHERE seq>=?7 AND media_used<=29360128
         \\)

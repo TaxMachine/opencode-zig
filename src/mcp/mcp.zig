@@ -160,6 +160,13 @@ pub fn names(a: Allocator, root: Text) !Text {
         try list.append(a, server.name);
     };
     try list.appendSlice(a, try @import("client_mcp.zig").names(a, root));
+    // The server list lands in a tool description inside the cached prefix;
+    // keep its bytes deterministic regardless of connection order.
+    std.mem.sort(Text, list.items, {}, struct {
+        fn less(_: void, x: Text, y: Text) bool {
+            return std.mem.order(u8, x, y) == .lt;
+        }
+    }.less);
     return std.mem.join(a, ", ", list.items);
 }
 pub fn serverList(a: Allocator, root: Text) !Text {

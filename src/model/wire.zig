@@ -23,6 +23,13 @@ fn parse(a: Allocator, text: Text) !Value {
 fn json(a: Allocator, data: anytype) !Text {
     return std.json.Stringify.valueAlloc(a, data, .{});
 }
+fn cacheMark(a: Allocator, v: *Value) void {
+    if (v.* != .object) return;
+    var mark: std.json.ObjectMap = .empty;
+    mark.put(a, "type", .{ .string = "ephemeral" }) catch return;
+    v.*.object.put(a, "cache_control", .{ .object = mark }) catch {};
+}
+
 const List = struct {
     values: std.ArrayList(Value) = .empty,
     fn push(self: *List, a: Allocator, data: anytype) !void {
@@ -47,12 +54,16 @@ pub fn request(a: Allocator, protocol: Protocol, body: Text) !Text {
     }
     var output = List{};
     var system: ?Text = null;
+    var system_blocks = List{};
     var names: std.StringHashMapUnmanaged(Text) = .empty;
     for (items(get(payload, "messages"))) |message| {
         const role = str(message, "role");
         const content = str(message, "content");
         if (eq(role, "system") and protocol != .responses) {
-            system = content;
+            // Multiple system messages keep their order: joined for the
+            // string-system protocols, kept as blocks for messages.
+            system = if (system) |prior| try std.fmt.allocPrint(a, "{s}\n\n{s}", .{ prior, content }) else content;
+            if (protocol == .messages) try system_blocks.push(a, .{ .type = "text", .text = content });
             continue;
         }
         if (protocol == .responses and eq(role, "system")) {
@@ -140,6 +151,23 @@ pub fn request(a: Allocator, protocol: Protocol, body: Text) !Text {
     const model = str(payload, "model");
     const list = tools.values.items;
     const history = output.values.items;
+    if (protocol == .messages) {
+        // Ephemeral cache breakpoints on the stable prefix end (system,
+        // tools) and the moving history tail: prefix caches match only up
+        // to the first differing byte, so these turns repeat reads into
+        // ~10% price instead of full input price.
+        if (system_blocks.values.items.len > 0) cacheMark(a, &system_blocks.values.items[system_blocks.values.items.len - 1]);
+        if (tools.values.items.len > 0) cacheMark(a, &tools.values.items[tools.values.items.len - 1]);
+        if (output.values.items.len > 0) {
+            const last = &output.values.items[output.values.items.len - 1];
+            if (last.* == .object) {
+                if (last.*.object.getPtr("content")) |content| {
+                    if (content.* == .array and content.*.array.items.len > 0) cacheMark(a, &content.*.array.items[content.*.array.items.len - 1]);
+                }
+            }
+        }
+    }
+    if (protocol == .messages and system_blocks.values.items.len > 0) return json(a, .{ .model = model, .system = system_blocks.values.items, .messages = history, .tools = list, .max_tokens = 4096, .stream = true });
     if (system) |prompt| switch (protocol) {
         .messages => return json(a, .{ .model = model, .system = prompt, .messages = history, .tools = list, .max_tokens = 4096, .stream = true }),
         .interactions => return json(a, .{ .model = model, .system_instruction = prompt, .input = history, .tools = list, .store = false, .stream = true }),

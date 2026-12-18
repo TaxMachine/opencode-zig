@@ -41,8 +41,9 @@ def shapes(mode,first,second):
   assert 'read' in names(first['tools']) and all(t.get('type')=='function' for t in first['tools']),names(first['tools'])
   assert second['input'][-2:]==[dict(type='function_call',call_id='call_1',name='read',arguments=ARGS),dict(type='function_call_output',call_id='call_1',output='hello from the file')],second['input'][-2:]
  if mode=='messages':
-  assert 'read' in names(first['tools']) and all('input_schema' in t for t in first['tools']) and isinstance(first.get('system',''),str)
-  assert second['messages'][-2:]==[dict(role='assistant',content=[dict(type='tool_use',id='toolu_1',name='read',input=dict(path='note.txt'))]),dict(role='user',content=[dict(type='tool_result',tool_use_id='toolu_1',content='hello from the file')])],second['messages'][-2:]
+  sys=first.get('system','');assert isinstance(sys,str) or (isinstance(sys,list) and sys and sys[-1].get('cache_control',{}).get('type')=='ephemeral'),sys
+  assert 'read' in names(first['tools']) and all('input_schema' in t for t in first['tools'])
+  assert second['messages'][-2:]==[dict(role='assistant',content=[dict(type='tool_use',id='toolu_1',name='read',input=dict(path='note.txt'))]),dict(role='user',content=[dict(type='tool_result',tool_use_id='toolu_1',content='hello from the file',cache_control=dict(type='ephemeral'))])],second['messages'][-2:]
  if mode=='generate-content':
   assert 'read' in names(first['tools'][0]['functionDeclarations'])
   assert second['contents'][-2:]==[dict(role='model',parts=[dict(functionCall=dict(name='read',args=dict(path='note.txt')))]),dict(role='user',parts=[dict(functionResponse=dict(name='read',response=dict(name='read',content='hello from the file')))])],second['contents'][-2:]

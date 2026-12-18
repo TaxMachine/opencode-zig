@@ -876,6 +876,12 @@ pub fn skillNudgeCheck(ctx: *Ctx, registry: *Registry, a: Allocator, sid: Text) 
     try kvPut(ctx, cursor_key, max_row);
 }
 
+pub fn skillNudgePeek(ctx: *Ctx, a: Allocator, sid: Text) !Text {
+    ctx.namespace = skill_namespace;
+    const pending_key = try std.fmt.allocPrint(a, "nudge:{s}", .{sid});
+    return kvGet(ctx, a, pending_key);
+}
+
 pub fn skillNudgeTake(ctx: *Ctx, a: Allocator, sid: Text) !Text {
     ctx.namespace = skill_namespace;
     const pending_key = try std.fmt.allocPrint(a, "nudge:{s}", .{sid});
