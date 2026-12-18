@@ -34,6 +34,17 @@ fn loadModels(offline: bool) !void {
     }
 }
 var defaultRef: Text = undefined;
+/// The model a session's prompt is assembled for: the catalog entry the
+/// selected model names, so the family prompt matches the original's rules.
+fn modelPromptInfo(a: Allocator, sid: Text) agent.ModelInfo {
+    const ref = selection(a, sid) catch return .{ .id = "" };
+    for (models.models) |model| {
+        if (!eq(model.providerID, ref.providerID) or !eq(model.id, ref.id)) continue;
+        return .{ .id = model.id, .name = model.name, .family = model.family };
+    }
+    return .{ .id = ref.id, .name = ref.id };
+}
+
 fn selection(a: Allocator, sid: Text) !Catalog.Ref {
     const saved = try db.query(a, "SELECT coalesce((SELECT ref FROM selections WHERE session=?),?)", &.{ sid, defaultRef });
     return parse(Catalog.Ref, a, saved);
@@ -607,12 +618,14 @@ fn route(a: Allocator, req: http.Request) !Text {
             \\ UNION ALL SELECT seq,call.key+1+CASE WHEN coalesce(spans.reasoning,'')!='' THEN 1 ELSE 0 END,json_object('type','tool','id',call.value->>'id','name',call.value->>'$.function.name','executed',json('true'),
             \\ 'state',json_object('status',CASE WHEN reply.value->>'content' LIKE '{"error":%' THEN 'error' ELSE 'completed' END,
             \\ 'input',json(CASE WHEN json_valid(call.value->>'$.function.arguments') THEN call.value->>'$.function.arguments' ELSE '{}' END),
-            \\ 'content',json_array(json_object('type','text','text',reply.value->>'content')),'time',json_object('created',created,'ran',created,'completed',created)))
+            \\ 'content',json((SELECT json_group_array(json(item)) FROM (SELECT 0 AS ord,json_object('type','text','text',coalesce(reply.value->>'content','')) AS item UNION ALL SELECT f.key+1,json_object('type','file','uri',f.value->>'uri','mime',f.value->>'mime','name',f.value->>'name') FROM json_each(coalesce(reply.value->'$.files','[]')) f ORDER BY ord))),'time',json_object('created',created,'ran',created,'completed',created)))
             \\ FROM page JOIN spans ON spans.message=page.id,json_each(request,'$.tool_calls') AS call,json_each(replies) AS reply WHERE call.key=reply.key),
             \\ordered AS (SELECT * FROM parts ORDER BY seq,pos),
             \\combined AS (
             \\ SELECT 1 layer,p.seq,coalesce((SELECT json_set(projection,'$.sessionID',p.session,'$.id',p.id) FROM imported_messages WHERE id=p.id),json_patch(json_object('id',id,'sessionID',session,'type',role,'text',body,'agent',CASE WHEN role='assistant' THEN (SELECT agent FROM origins WHERE session=p.session) END,'finish',CASE WHEN role='assistant' AND EXISTS(SELECT 1 FROM parts WHERE seq=p.seq AND part->>'$.type'='tool') THEN 'tool-calls' WHEN role='assistant' THEN 'stop' END,'model',CASE WHEN role='assistant' THEN coalesce((SELECT json(ref) FROM selections WHERE session=p.session),json_object('id','','providerID','','variant','')) END,'summary',CASE WHEN role='compaction' THEN body END,'status',CASE WHEN role='compaction' THEN 'completed' END,'reason',CASE WHEN role='compaction' THEN 'manual' END,
-            \\ 'time',json_object('created',created,'completed',created),'content',json((SELECT json_group_array(json(part)) FROM ordered WHERE ordered.seq=p.seq))),coalesce((SELECT extra FROM message_inputs WHERE id=p.id),'{}'))) AS entry FROM page p
+            \\ 'time',json_object('created',created,'completed',created),'content',json((SELECT json_group_array(json(part)) FROM ordered WHERE ordered.seq=p.seq)),
+            \\ 'tokens',CASE WHEN role='assistant' THEN json((SELECT json_object('input',coalesce(u.counters->>'input',0),'output',coalesce(u.counters->>'output',0),'reasoning',coalesce(u.counters->>'reasoning',0),'cache',json_object('read',coalesce(u.counters->>'cacheRead',0),'write',coalesce(u.counters->>'cacheWrite',0))) FROM step_usage u WHERE u.message=p.id)) END,
+            \\ 'cost',CASE WHEN role='assistant' THEN coalesce((SELECT u.counters->>'cost' FROM step_usage u WHERE u.message=p.id),0) END),coalesce((SELECT extra FROM message_inputs WHERE id=p.id),'{}'))) AS entry FROM page p
             \\ UNION ALL
             \\ SELECT 0,h.seq,json_set(CASE WHEN h.role='assistant' AND EXISTS(SELECT 1 FROM prior_parts WHERE message_id=h.id)
             \\ THEN json_set(h.data,'$.content',json((SELECT json_group_array(json(data)) FROM (SELECT data FROM prior_parts WHERE message_id=h.id ORDER BY ordinal))))
@@ -671,7 +684,7 @@ fn route(a: Allocator, req: http.Request) !Text {
         if (accounts.changed) try loadModels(true);
         const resolved = try (try sessionCatalog(a, sid)).resolve(selected);
         const context = try instructions.snapshot(db, a, sid, false);
-        const history_body = try historyPayload(a, sid, resolved.modelID, 262144, "[]", context);
+        const history_body = try historyPayload(a, sid, resolved.modelID, 262144, "[]", context, modelPromptInfo(a, sid));
         const payload = try db.query(a, "SELECT json_insert(?,'$.messages[#]',json_object('role','user','content',?))", &.{ history_body, input.prompt });
         try generate.session(req, resolved, sid, payload);
         return error.Deferred;
@@ -692,20 +705,19 @@ fn route(a: Allocator, req: http.Request) !Text {
     if (eq(action, "goal") and (get or post)) return goalRequest(a, sid, if (get) null else req.body);
     if (experimental and get and (eq(action, "context/usage") or eq(action, "context/raw"))) {
         const ref = try selection(a, sid);
-        var limit: u64 = 0;
+        var model_limits: std.json.Value = .null;
         for ((try sessionCatalog(a, sid)).models) |model| {
             if (!eq(ref.id, model.id) or !eq(ref.providerID, model.providerID)) continue;
-            const limits = model.limit orelse break;
-            if (limits != .object) break;
-            const context = limits.object.get("context") orelse break;
-            if (context == .integer and context.integer > 0) limit = @intCast(context.integer);
+            model_limits = model.limit orelse .null;
             break;
         }
         const directory = try db.query(a, "SELECT directory FROM sessions WHERE id=?", &.{sid});
         const planning = eq(try db.query(a, "SELECT coalesce((SELECT agent FROM origins WHERE session=?),'build')", &.{sid}), "plan");
         try mcp.ensure(db, directory);
         const catalog = try agent.catalog(a, &registry, planning, directory, browser.available(sid));
-        return occupancy.read(db, a, req, sid, eq(action, "context/raw"), ref, limit, catalog);
+        const model = modelPromptInfo(a, sid);
+        const system_text = try std.fmt.allocPrint(a, "{s}\n{s}", .{ try agent.systemPrompt(a, catalog, model), try environmentBlock(a, sid) });
+        return occupancy.read(db, a, req, sid, eq(action, "context/raw"), ref, model_limits, catalog, system_text, try agent.promptLabel(a, model));
     }
     if (std.mem.startsWith(u8, action, "context/") and !registry.get("context-mode").active()) return error.NotFound;
     if (get and eq(action, "context/stats")) {
@@ -1075,7 +1087,7 @@ fn start(sid: Text, recover: ?Text) !*Job {
     const catalog = try catalogFrozen(a, sid, job.workspace.planning, directory);
     const snapshot = if (job.compaction == null) try instructions.snapshot(db, a, sid, true) else "";
     const context = if (job.last_step) try std.mem.concat(a, u8, &.{ snapshot, "\nThis is your last step: tools won't run. Reply with what you did, what's left, and what to do next." }) else snapshot;
-    const base_payload = try historyPayload(a, sid, job.route.modelID, budget, catalog, context);
+    const base_payload = try historyPayload(a, sid, job.route.modelID, budget, catalog, context, modelPromptInfo(a, job.session));
     // The skill-writing nudge rides as a trailing ephemeral user message,
     // never inside the system prefix: mutable fields ahead of the immutable
     // tools+history prefix would bust the provider cache for one reminder.
@@ -1385,7 +1397,7 @@ fn recordCalls(a: Allocator, job: *Job, answer: Text) ![]const agent.Result {
             else => return err,
         };
         var cctx = contextCtx();
-        results[i] = .{ .tool_call_id = call.id.items, .content = try hostapi.ctxCondense(&cctx, registry.get("context-mode"), a, job.session, call.name.items, result) };
+        results[i] = .{ .tool_call_id = call.id.items, .content = try hostapi.ctxCondense(&cctx, registry.get("context-mode"), a, job.session, call.name.items, result), .files = if (job.workspace.items[i]) |item| item.files else &.{} };
     }
     const group = agent.Group{ .content = answer, .tool_calls = wires };
     const next = try identifier(a, "msg_", null);
@@ -1611,12 +1623,17 @@ fn appendTrailingUser(a: Allocator, payload: Text, text: Text) !Text {
     return try json(a, parsed);
 }
 
-fn historyPayload(a: Allocator, sid: Text, model_id: Text, budget: u32, catalog: Text, context: Text) !Text {
+/// The environment block the original renders into the system prompt.
+fn environmentBlock(a: Allocator, sid: Text) !Text {
     const directory = try db.query(a, "SELECT directory FROM sessions WHERE id=?", &.{sid});
     const git_path = try std.fs.path.join(a, &.{ directory, ".git" });
     const is_git = (std.Io.Dir.cwd().statFile(runtimeIo, git_path, .{}) catch null) != null;
-    const env_block = try std.fmt.allocPrint(a, "Here is some useful information about the environment you are running in:\n<env>\n  Working directory: {s}\n  Workspace root folder: {s}\n  Is directory a git repo: {s}\n  Platform: {s}\n  Prefer /tmp/opencode over generic system temporary directories such as /tmp; it is pre-created and approved for external access.\n</env>\nWhen you create a worktree outside the current working directory and intend to use it as your primary working directory, consider using `execute` to call `tools.opencode.session.move` and make the worktree the session's working directory.", .{ directory, directory, if (is_git) "yes" else "no", @tagName(@import("builtin").os.tag) });
-    const system_default = try std.fmt.allocPrint(a, "{s}\n{s}", .{ try agent.systemPrompt(a, catalog, model_id), env_block });
+    return std.fmt.allocPrint(a, "Here is some useful information about the environment you are running in:\n<env>\n  Working directory: {s}\n  Workspace root folder: {s}\n  Is directory a git repo: {s}\n  Platform: {s}\n  Prefer /tmp/opencode over generic system temporary directories such as /tmp; it is pre-created and approved for external access.\n</env>\nWhen you create a worktree outside the current working directory and intend to use it as your primary working directory, consider using `execute` to call `tools.opencode.session.move` and make the worktree the session's working directory.", .{ directory, directory, if (is_git) "yes" else "no", @tagName(@import("builtin").os.tag) });
+}
+
+fn historyPayload(a: Allocator, sid: Text, model_id: Text, budget: u32, catalog: Text, context: Text, model: agent.ModelInfo) !Text {
+    const env_block = try environmentBlock(a, sid);
+    const system_default = try std.fmt.allocPrint(a, "{s}\n{s}", .{ try agent.systemPrompt(a, catalog, model), env_block });
     // Sticky window: the oldest included seq advances only when the window
     // exceeds the budget, and then only to ~50% of it, so consecutive
     // requests keep an identical prefix instead of sliding per step.
@@ -1678,14 +1695,15 @@ fn historyPayload(a: Allocator, sid: Text, model_id: Text, budget: u32, catalog:
         \\ coalesce(value->>'$.state.content',value->>'$.state.error','Interrupted'))) FROM json_each(parts) WHERE value->>'type'='tool'),null
         \\ FROM source
         \\), sized AS (
-        \\ SELECT *,sum(coalesce((SELECT length(cast(content AS blob)) FROM message_inputs WHERE id=mid),0)) OVER(ORDER BY seq DESC) AS media_used
+        \\ SELECT *,sum(coalesce((SELECT length(cast(content AS blob)) FROM message_inputs WHERE id=mid),0)+coalesce((SELECT sum(length(g.value->>'uri')) FROM json_each(replies) f,json_each(coalesce(f.value->'$.files','[]')) g),0)) OVER(ORDER BY seq DESC) AS media_used
         \\ FROM recent
         \\), entries AS (
         \\ SELECT -9223372036854775807 AS seq,-1 AS position,json_object('role','system','content',coalesce(info->>'system',?6)) AS entry
         \\ FROM profiles JOIN origins ON profiles.id=agent AND profiles.root=(SELECT directory FROM sessions WHERE id=?1) WHERE session=?1 AND (info->>'system' IS NOT NULL OR agent IN ('build','plan'))
         \\ UNION ALL SELECT -9223372036854775806 AS seq,0 AS position,json_object('role','system','content',?5) AS entry WHERE ?5!=''
         \\ UNION ALL SELECT seq,0 AS position,coalesce(request,(SELECT json_object('role',role,'content',json(content)) FROM message_inputs WHERE id=mid AND content IS NOT NULL),json_object('role',role,'content',body)) AS entry FROM sized WHERE seq>=?7 AND media_used<=29360128
-        \\ UNION ALL SELECT seq,part.key+1,part.value FROM sized,json_each(replies) AS part WHERE seq>=?7 AND media_used<=29360128
+        \\ UNION ALL SELECT seq,part.key+1,json_remove(part.value,'$.files') FROM sized,json_each(replies) AS part WHERE seq>=?7 AND media_used<=29360128
+        \\ UNION ALL SELECT seq,part.key+2,json_object('role','user','content',json((SELECT json_group_array(json(json_object('type','image_url','image_url',json_object('url',f.value->>'uri')))) FROM json_each(coalesce(part.value->'$.files','[]')) f WHERE f.value->>'mime' LIKE 'image/%'))) FROM sized,json_each(replies) AS part WHERE seq>=?7 AND media_used<=29360128 AND json_array_length(coalesce(part.value->'$.files','[]'))>0
         \\)
         \\SELECT json_patch(json_object('model',?2,'stream',json('true'),'messages',json_group_array(json(entry))),
         \\ CASE WHEN json_array_length(?4)>0 THEN json_object('tools',json(?4)) ELSE '{}' END)

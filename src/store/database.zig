@@ -37,7 +37,7 @@ pub fn close(db: Database) void {
 fn statement(db: Database, sql: [:0]const u8, args: []const Text) !Handle {
     var stmt: ?Handle = null;
     if (sqlite3_prepare_v2(db.handle, sql, -1, &stmt, null) != 0) {
-        std.log.err("SQL: {s}", .{sqlite3_errmsg(db.handle)});
+        std.log.err("SQL: {s}\n{s}", .{ sqlite3_errmsg(db.handle), sql });
         return error.Database;
     }
     errdefer _ = sqlite3_finalize(stmt.?);

@@ -31,10 +31,10 @@ fn policy(db: Db, a: Allocator, sid: Text, input: Input) !Effect {
     for (input.resources) |resource| {
         const verdict = try db.query(a,
             \\SELECT coalesce((SELECT value->>'effect' FROM profiles JOIN origins ON agent=profiles.id AND profiles.root=(SELECT directory FROM sessions WHERE id=origins.session),json_each(info,'$.permissions')
-            \\ WHERE session=?3 AND (?1 GLOB (value->>'action') OR (?1='bash' AND value->>'action'='shell')) AND ?2 GLOB (value->>'resource') ORDER BY key DESC LIMIT 1),
-            \\ (SELECT effect FROM local_rules WHERE root=(SELECT directory FROM sessions WHERE id=?3) AND (?1 GLOB action OR (?1='bash' AND action='shell')) AND ?2 GLOB resource ORDER BY rowid DESC LIMIT 1),
-            \\ (SELECT effect FROM rules WHERE (?1 GLOB action OR (?1='bash' AND action='shell')) AND ?2 GLOB resource ORDER BY rowid DESC LIMIT 1),
-            \\(SELECT 'allow' FROM grants WHERE action=?1 AND resource=?2 AND directory=(SELECT directory FROM sessions WHERE id=?3)), (CASE WHEN ?1='read' AND (?2 LIKE '%.env' OR ?2 LIKE '%.env.%') AND ?2 NOT LIKE '%.env.example' THEN 'ask' ELSE 'allow' END))
+            \\ WHERE session=?3 AND (?1 GLOB (value->>'action') OR ((?1='bash' OR ?1='shell') AND (value->>'action'='bash' OR value->>'action'='shell'))) AND ?2 GLOB (value->>'resource') ORDER BY key DESC LIMIT 1),
+            \\ (SELECT effect FROM local_rules WHERE root=(SELECT directory FROM sessions WHERE id=?3) AND (?1 GLOB action OR ((?1='bash' OR ?1='shell') AND (action='bash' OR action='shell'))) AND ?2 GLOB resource ORDER BY rowid DESC LIMIT 1),
+            \\ (SELECT effect FROM rules WHERE (?1 GLOB action OR ((?1='bash' OR ?1='shell') AND (action='bash' OR action='shell'))) AND ?2 GLOB resource ORDER BY rowid DESC LIMIT 1),
+            \\(SELECT 'allow' FROM grants WHERE (action=?1 OR ((?1='bash' OR ?1='shell') AND (action='bash' OR action='shell'))) AND resource=?2 AND directory=(SELECT directory FROM sessions WHERE id=?3)), (CASE WHEN ?1='read' AND (?2 LIKE '%.env' OR ?2 LIKE '%.env.%') AND ?2 NOT LIKE '%.env.example' THEN 'ask' ELSE 'allow' END))
         , &.{ input.action, resource, sid });
         if (same(verdict, "deny")) return .deny;
         if (!same(verdict, "allow")) effect = .ask;
