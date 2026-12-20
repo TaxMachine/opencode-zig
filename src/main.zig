@@ -535,6 +535,7 @@ fn route(a: Allocator, req: http.Request) !Text {
         const change = try parse(struct { agent: Text }, a, req.body);
         const profile = try profiles.select(db, a, try db.query(a, "SELECT directory FROM sessions WHERE id=?", &.{sid}), change.agent);
         const name = profile.id;
+        const previous = try db.query(a, "SELECT coalesce(agent,'') FROM origins WHERE session=?", &.{sid});
         try db.exec("BEGIN", &.{});
         errdefer rollback();
         try db.exec("INSERT INTO origins(session,agent) VALUES(?,?) ON CONFLICT(session) DO UPDATE SET agent=excluded.agent", &.{ sid, name });
@@ -544,7 +545,8 @@ fn route(a: Allocator, req: http.Request) !Text {
         }
         if (eq(name, "plan")) try db.exec("UPDATE sessions SET goal=json_set(goal,'$.state',2) WHERE id=? AND goal->>'state'=1", &.{sid});
         try db.exec("COMMIT", &.{});
-        http.broadcast(try json(a, .{ .type = "session.agent.updated", .data = .{ .sessionID = sid, .agent = name } }));
+        publish(a, sid, try json(a, .{ .type = "session.agent.selected", .data = .{ .sessionID = sid, .agent = name, .previous = previous } }));
+        if (profile.model) |ref| publish(a, sid, try json(a, .{ .type = "session.model.selected", .data = .{ .sessionID = sid, .model = ref } }));
         return "";
     }
     if (experimental and get and eq(action, "terminal/read")) return terminal.read(a, sid, req);
@@ -580,9 +582,10 @@ fn route(a: Allocator, req: http.Request) !Text {
     if (post and eq(action, "model")) {
         const input = try parse(struct { model: Catalog.Ref }, a, req.body);
         _ = try (try sessionCatalog(a, sid)).resolve(input.model);
+        const previous = try db.query(a, "SELECT json(ref) FROM selections WHERE session=?", &.{sid});
         try db.exec("INSERT OR REPLACE INTO selections VALUES(?,?)", &.{ sid, try json(a, input.model) });
         wake = true;
-        http.broadcast(try json(a, .{ .type = "session.model.updated", .data = .{ .sessionID = sid, .model = input.model } }));
+        publish(a, sid, try json(a, .{ .type = "session.model.selected", .data = .{ .sessionID = sid, .model = input.model, .previous = if (previous.len > 0) try parse(std.json.Value, a, previous) else null } }));
         return "";
     }
     if (action.len == 0) {
