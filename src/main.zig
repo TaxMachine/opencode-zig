@@ -861,6 +861,10 @@ fn step() void {
                 defer frame.deinit();
                 emit(frame.allocator(), if (job.compaction != null) "session.compaction.delta" else "session.text.delta", job.session, job.id, job.buffer[job.sent..available]);
                 job.sent = available;
+                // The streamed text lands in the row as it pumps, like the original's
+                // text.ended projection, so a server death mid-stream keeps what the
+                // model already said.
+                if (job.compaction == null) db.exec("UPDATE messages SET body=?2 WHERE id=?1 AND role='assistant'", &.{ job.id, job.buffer[0..available] }) catch {};
             }
             if (job.reasoning_sent < job.reasoning_bytes.items.len) {
                 var rframe = std.heap.ArenaAllocator.init(std.heap.page_allocator);
@@ -1120,7 +1124,13 @@ fn start(sid: Text, recover: ?Text) !*Job {
     if (recover == null) try db.exec("INSERT INTO savings(session,dropped) SELECT ?1,max(0,coalesce(sum(length(cast(body AS blob))),0)-(SELECT coalesce(sum(length(cast(json_extract(value,'$.content') AS blob))),0) FROM json_each(?2,'$.messages') WHERE json_extract(value,'$.role')!='tool')) FROM messages WHERE session=?1 ON CONFLICT(session) DO UPDATE SET dropped=dropped+excluded.dropped", &.{ sid, payload });
     const request = if (job.compaction != null) try compact.request(db, a, payload) else payload;
     job.body = try a.dupeZ(u8, try @import("model/wire.zig").request(a, job.route.protocol, request));
-    if (recover == null) try db.exec("INSERT INTO claims(session,id) VALUES(?,?)", &.{ sid, job.id });
+    if (recover == null) {
+        try db.exec("INSERT INTO claims(session,id) VALUES(?,?)", &.{ sid, job.id });
+        // The step's row exists from its start, like the original's Step.Started
+        // projection, so a server that dies mid-stream leaves the step in place
+        // instead of losing the text the model already streamed.
+        try db.exec("INSERT OR IGNORE INTO messages(id,session,role,body) VALUES(?,?,'assistant','')", &.{ job.id, sid });
+    }
     if (recover == null) if (job.compaction) |input| {
         try db.exec("INSERT INTO compact_claim VALUES(?,?)", &.{ sid, input });
         try db.exec("DELETE FROM inbox WHERE id=?", &.{input});
@@ -1159,7 +1169,8 @@ fn finish(job: *Job) !void {
     try db.exec("BEGIN", &.{});
     errdefer rollback();
     if (job.interrupted.load(.acquire)) try db.exec("UPDATE inbox SET ready=0 WHERE session=?", &.{job.session});
-    if (answer) |text| try db.exec("INSERT INTO messages(id,session,role,body) VALUES(?,?,'assistant',?)", &.{ job.id, job.session, text });
+    // The row exists from the step's start; settle its text now.
+    if (answer) |text| try db.exec("INSERT INTO messages(id,session,role,body) VALUES(?,?,'assistant',?) ON CONFLICT(id) DO UPDATE SET body=excluded.body WHERE messages.role='assistant'", &.{ job.id, job.session, text });
     try db.exec("UPDATE sessions SET updated=unixepoch()*1000 WHERE id=?", &.{job.session});
     if (answer != null and job.calls.count > 0 and !job.last_step) {
         results = try recordCalls(job.arena.allocator(), job, answer.?);
@@ -1193,6 +1204,8 @@ fn finish(job: *Job) !void {
     toolEvents(a, job, results);
     if (answer == null) {
         if (job.interrupted.load(.acquire)) job.failure = .{ .message = "Interrupted" };
+        // A step that never produced text leaves no row behind.
+        try db.exec("DELETE FROM messages WHERE id=? AND role='assistant' AND body=''", &.{job.id});
         const event = .{ .type = "session.step.failed", .data = .{ .sessionID = job.session, .assistantMessageID = job.id, .@"error" = job.failure } };
         publish(a, job.session, json(a, event) catch return);
         endExecution(job, false);
